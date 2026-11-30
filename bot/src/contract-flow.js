@@ -149,14 +149,31 @@ async function review(send, env, chatId, draft, note = '') {
   ], draft.preview);
 }
 
+export async function offerContractFromSbkts(env, userId, document) {
+  if (!await canFillContract(env, userId)) return null;
+  const id = crypto.randomUUID();
+  const fields = extractContractApplicant(document);
+  const context = env.APPLICATIONS.getByName(`contract-sbkts:${userId}:${id}`);
+  await context.saveContractDraft({ id, fields });
+  return { text: '📝 Заполнить договор', callback_data: `contract:sbkts:${id}` };
+}
+
 export async function handleContractCallback(env, query, send) {
   if (!query.data?.startsWith('contract:')) return false;
   const userId = query.from?.id;
   if (!isPrivateOwner(query.message, userId) || !await canFillContract(env, userId)) return true;
   const store = flowStore(env, userId);
-  if (query.data === 'contract:open') {
+  const sbkts = query.data.match(/^contract:sbkts:([0-9a-f-]{36})$/);
+  if (query.data === 'contract:open' || sbkts) {
+    const source = sbkts
+      ? await env.APPLICATIONS.getByName(`contract-sbkts:${userId}:${sbkts[1]}`).getContractDraft()
+      : null;
+    if (sbkts && !source) {
+      await send(env, 'sendMessage', { chat_id: userId, text: 'Срок действия кнопки истёк. Отправьте СБКТС ещё раз.' });
+      return true;
+    }
     const previous = await store.getContractDraft();
-    const initial = { id: crypto.randomUUID().slice(0, 12), stage: 'choose-template', fields: {} };
+    const initial = { id: crypto.randomUUID().slice(0, 12), stage: source ? 'template' : 'choose-template', fields: source?.fields || {} };
     const draft = await show(send, env, userId, initial, 'Какой договор заполнить?', [
       [button(initial, 'TR-24', 'tr24'), button(initial, 'ЛОГ', 'log')]
     ], previous?.preview);
