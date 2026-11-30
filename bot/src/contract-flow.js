@@ -36,6 +36,7 @@ function isPrivateOwner(message, userId) {
 
 function valid(key, value) {
   if (!value || value.length > 350) return false;
+  if (key === 'address') return /\p{L}{2}/u.test(value) && !/^паспорт(?:\s|:|$)/i.test(value);
   if (key === 'series') return /^[0-9]{4}$/.test(value);
   if (key === 'number') return /^[0-9]{6}$/.test(value);
   if (key === 'full_name') return /^[\p{L}–-]+(?: +[\p{L}–-]+){1,2}$/u.test(value);
@@ -134,7 +135,9 @@ async function show(send, env, chatId, draft, text, rows, previous) {
 
 function promptPassport(send, env, userId, draft) {
   return show(send, env, userId, { ...draft, stage: 'photo' },
-    'Загрузите паспорт или введите данные вручную. Принимаю фото и PDF с разворотом на первой странице.',
+    [draft.fields.full_name ? `Заявитель из СБКТС: ${draft.fields.full_name}.` : '',
+      'Загрузите паспорт именно этого заявителя или введите его данные вручную. Принимаю фото и PDF с разворотом на первой странице.']
+      .filter(Boolean).join('\n'),
     [[button(draft, 'Ввести вручную', 'manual')]], draft.preview);
 }
 
@@ -142,7 +145,8 @@ async function review(send, env, chatId, draft, note = '') {
   const complete = keys.every(key => valid(key, draft.fields[key]));
   return show(send, env, chatId, { ...draft, stage: 'review', field: null }, [
     note, draft.template === 'tr24' ? 'Договор TR-24' : 'Договор ЛОГ', '',
-    ...keys.map(key => `${labels[key]}: ${draft.fields[key] || 'не заполнено'}`)
+    ...keys.map(key => `${labels[key]}: ${valid(key, draft.fields[key]) ? draft.fields[key] : 'не заполнено'}`),
+    'Перед выдачей проверьте, что паспорт принадлежит заявителю из СБКТС.'
   ].filter(Boolean).join('\n'), [
     ...(complete ? [[button(draft, 'Подтвердить и получить Word', 'confirm')]] : []),
     [button(draft, complete ? 'Изменить паспортные данные' : 'Ввести вручную', 'manual'), button(draft, 'Загрузить паспорт', 'photo')]
@@ -320,7 +324,7 @@ export async function handleContractMessage(env, message, send) {
         if (!draft.fields[key]) draft.fields[key] = fields[key];
       }
       if (!recognized.length) {
-        draft = await review(send, env, userId, draft, 'Файл обработан, но паспортные данные не прочитались. Пришлите более чёткий разворот или введите данные вручную.');
+        draft = await review(send, env, userId, draft, 'Файл обработан, но паспортные данные не прочитались. Попробуйте загрузить исходный PDF или фото файлом либо введите данные вручную.');
         await store.updateContractDraft(draft);
         return true;
       }
