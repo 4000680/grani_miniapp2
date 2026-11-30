@@ -68,8 +68,14 @@ export async function offerFtsCheck(env, message, vehicle, send, options = {}) {
     model: [vehicle.brand, vehicle.model].filter(Boolean).join(' ')
   }, createdAt: Date.now() });
   const existing = message.reply_markup?.inline_keyboard || [];
+  const rows = [...existing];
+  const contractIndex = options.contractButton
+    ? rows.findIndex(row => row.some(button => button.callback_data === options.contractButton.callback_data))
+    : -1;
+  rows.splice(contractIndex < 0 ? rows.length : contractIndex, 0,
+    [{ text: options.declaration ? '🔎 Сверить с ФТС' : '🔎 Проверить ФТС', callback_data: `fts:check:${id}` }]);
   await send(env, 'editMessageReplyMarkup', { chat_id: userId, message_id: message.message_id,
-    reply_markup: { inline_keyboard: [...existing, [{ text: options.declaration ? '🔎 Сверить с ФТС' : '🔎 Проверить ФТС', callback_data: `fts:check:${id}` }]] } });
+    reply_markup: { inline_keyboard: rows } });
 }
 
 export async function handleFtsCallback(env, query, send) {

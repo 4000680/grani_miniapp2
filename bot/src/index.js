@@ -1,5 +1,5 @@
 import { hasContractAccess, setContractAccess } from './contract-access.js';
-import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage } from './contract-flow.js';
+import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromSbkts } from './contract-flow.js';
 import { canUseBlueInk, setBlueInkAccess } from './blue-ink-access.js';
 import { handleBlueInkCallback, handleBlueInkUpload } from './blue-ink.js';
 import { reportBotIncident, monitorBotOperation, pollBotMonitoring, listBotIncidents, incidentText } from './bot-monitoring.js';
@@ -733,12 +733,13 @@ function formatDocumentResult(vehicle, util, deadline = null, target = todayUtc(
   return lines.join('\n');
 }
 
-async function sendDocumentIdentity(env, chatId, vehicle, replyToMessageId = null) {
-  if (!vehicle.vin && !vehicle.surname) return null;
+async function sendDocumentIdentity(env, chatId, vehicle, replyToMessageId = null, contractButton = null) {
+  if (!vehicle.vin && !vehicle.surname && !contractButton) return null;
   const identity = `${vehicle.vin || 'VIN не найден'} / ${vehicle.surname || 'фамилия не найдена'}`;
   const sent = await telegram(env, 'sendMessage', {
     chat_id: chatId,
-    text: `<tg-spoiler>${escapeHtml(identity)}</tg-spoiler>`,
+    text: vehicle.vin || vehicle.surname ? `<tg-spoiler>${escapeHtml(identity)}</tg-spoiler>` : 'СБКТС распознано.',
+    reply_markup: contractButton ? { inline_keyboard: [[contractButton]] } : undefined,
     parse_mode: 'HTML',
     reply_parameters: replyToMessageId ? {
       message_id: replyToMessageId,
@@ -748,7 +749,7 @@ async function sendDocumentIdentity(env, chatId, vehicle, replyToMessageId = nul
   if (env.APPLICATIONS) await offerFtsCheck(env, {
     from: { id: chatId }, chat: { id: chatId, type: Number(chatId) > 0 ? 'private' : 'group' },
     message_id: sent.message_id, reply_markup: sent.reply_markup
-  }, vehicle, telegram).catch(() => console.error('FTS button could not be attached'));
+  }, vehicle, telegram, { contractButton }).catch(() => console.error('FTS button could not be attached'));
   return sent;
 }
 
@@ -3501,7 +3502,7 @@ async function finishDocumentCalculation(env, message, status, declarationState,
   await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: status.message_id,
     text: result, parse_mode: 'HTML', reply_markup: calculationResultKeyboard(todayUtc().getUTCFullYear() < 2027) });
   await saveApplication(env, message.from?.id, applicationFromVehicle(vehicle, util), result, 'HTML');
-  await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id).catch(() => null);
+  await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id, declarationState?.contractButton).catch(() => null);
   await releaseTemporaryMessage(env, userId, status.message_id);
   if (!vehicle.issueDate) await sendIssueDatePrompt(env, message.chat.id, cases);
   await saveUtilYearContext(env, userId, vehicle, deadline);
@@ -3547,8 +3548,11 @@ async function handleDocument(env, message) {
       return new Uint8Array(await response.arrayBuffer());
     }, 10000);
     const checkSignature = message.chat.type === 'private' && await task.run('проверка доступа к подписи', () => canCheckSignature(env, message.from?.id), 1500).catch(() => false);
-    const { vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes, new Date(), { checkSignature }));
-    await finishDocumentCalculation(env, message, status, declarationState, vehicle, util, deadline);
+    const { document: parsedDocument, vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes, new Date(), { checkSignature }));
+    const contractButton = vehicle.type === 'sbkts' && message.chat.type === 'private' && String(message.chat.id) === String(userId)
+      ? await offerContractFromSbkts(env, userId, parsedDocument).catch(() => null)
+      : null;
+    await finishDocumentCalculation(env, message, status, { ...declarationState, contractButton }, vehicle, util, deadline);
   } catch (error) {
     const controlled = controlledDocumentError(error);
     if (controlled.code === 'ENGINE_VOLUME_NOT_DETECTED' && controlled.details?.vehicle?.type === 'sbkts') {
@@ -4213,6 +4217,9 @@ async function promptDeclarationFtsName(env, chatId, userId, state, workingMessa
   const reply_markup = next.vehicle.vin
     ? declarationKeyboard([], next.backFromFts || 'declaration:back:start')
     : confirmationKeyboard;
+  if (next.vehicle.type === 'sbkts' && next.contractButton && await canFillContract(env, userId)) {
+    reply_markup.inline_keyboard.push([next.contractButton]);
+  }
   const baseUtilLines = (next.util || []).map(item =>
     `<b>Коммерческий утилизационный сбор (${ageLabel(item.age)}):</b> ${formatMoney(item.commercial)}`
   );
@@ -4240,7 +4247,7 @@ async function promptDeclarationFtsName(env, chatId, userId, state, workingMessa
   if (env.APPLICATIONS) await offerFtsCheck(env, {
     from: { id: userId }, chat: { id: chatId, type: Number(chatId) > 0 ? 'private' : 'group' },
     message_id: ftsPromptMessage.message_id, reply_markup
-  }, next.vehicle, telegram, { declaration: true }).catch(() => console.error('Declaration FTS button could not be attached'));
+  }, next.vehicle, telegram, { declaration: true, ...(next.contractButton ? { contractButton: next.contractButton } : {}) }).catch(() => console.error('Declaration FTS button could not be attached'));
 }
 
 async function continueDeclarationAfterDocument(env, chatId, userId, state, vehicle, util, deadline, workingMessage = null) {
