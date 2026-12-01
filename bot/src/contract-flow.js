@@ -1,5 +1,6 @@
 import { extractContractApplicant, readPdf } from './document-processing.js';
 import { hasContractAccess } from './contract-access.js';
+import { maxPassportBytes, recognizeContractPassport } from './contract-passport-gemini.js';
 
 const labels = {
   full_name: 'ФИО',
@@ -299,7 +300,7 @@ export async function handleContractMessage(env, message, send) {
       await tell('Пришлите фото или PDF-скан паспорта.');
       return true;
     }
-    if (source.file_size > 8 * 1024 * 1024) {
+    if (source.file_size > maxPassportBytes) {
       await tell('Файл больше 8 МБ. Пришлите файл меньшего размера или введите данные вручную.');
       return true;
     }
@@ -308,12 +309,13 @@ export async function handleContractMessage(env, message, send) {
     try {
       const file = await send(env, 'getFile', { file_id: source.file_id }, { signal: AbortSignal.timeout(6000) });
       const photo = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`, { signal: AbortSignal.timeout(10000) });
-      if (!photo.ok) throw new Error('Telegram image unavailable');
+      if (!photo.ok || Number(photo.headers.get('content-length')) > maxPassportBytes) {
+        throw new Error('Telegram image unavailable or too large');
+      }
       const bytes = await photo.arrayBuffer();
-      if (bytes.byteLength > 8 * 1024 * 1024) throw new Error('Image too large');
+      if (bytes.byteLength > maxPassportBytes) throw new Error('Image too large');
       failureMessage = 'Сервис распознавания не смог обработать файл. Попробуйте фото или введите данные вручную.';
-      const result = await service(env, '/ocr', bytes, isPdf ? 'application/pdf' : 'application/octet-stream');
-      const fields = await result.json();
+      const fields = await recognizeContractPassport(env, bytes);
       if (!await store.claimContractDraft(draft.id, 'reading', 'photo')) return true;
       const recognized = passportKeys.filter(key => typeof fields[key] === 'string' && valid(key, fields[key]));
       for (const key of recognized) {
@@ -325,7 +327,9 @@ export async function handleContractMessage(env, message, send) {
         return true;
       }
     } catch (error) {
-      failureMessage += ` Код: ${contractErrorCode(error, 'OCR')}.`;
+      const code = ['FORMAT', 'CONFIG'].includes(error?.message) ? error.message : contractErrorCode(error, 'OCR');
+      console.error('Passport recognition failed', { code });
+      failureMessage += ` Код: ${code}.`;
       if (!await store.claimContractDraft(draft.id, 'reading', 'photo')) return true;
       draft = await review(send, env, userId, draft, failureMessage);
       await store.updateContractDraft(draft);
