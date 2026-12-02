@@ -48,7 +48,7 @@ test('access is closed by default and a grant can be revoked only by the admin',
   assert.equal(await canUseBlueInk(env, 200), false);
 });
 
-test('a document becomes a downloadable PNG once and its result can be deleted', async t => {
+test('a document never reaches rendering, even on duplicate delivery', async t => {
   const env = fixture(t);
   await setBlueInkAccess(env, 100, 200, true);
   const calls = [];
@@ -69,33 +69,18 @@ test('a document becomes a downloadable PNG once and its result can be deleted',
     if (url.startsWith('https://api.telegram.org/')) return new Response(sample);
     const payload = JSON.parse(options.body);
     requests.push(payload);
-    if (url.includes('gemini-3.1-flash-lite:')) {
-      return Response.json({ candidates: [{ content: { parts: [{ text: 'OTHER' }] } }] });
-    }
-    const part = { inlineData: { mimeType: 'image/png', data: Buffer.from(sample).toString('base64') } };
-    return Response.json({ candidates: [{ content: { parts: [part] } }] });
+    assert.match(url, /flash-lite:generateContent/);
+    return Response.json({ candidates: [{ content: { parts: [{ text: 'OTHER' }] } }] });
   });
   const chat = { type: 'private', id: 200 };
   const from = { id: 200 };
   const message = { chat, from, message_id: 11, photo: [{ file_id: 'input' }] };
   assert.equal(await handleBlueInkUpload(env, message, store, telegram), true);
   assert.equal(await handleBlueInkUpload(env, message, store, telegram), true);
-  assert.equal(requests.length, 2);
-  assert.equal(requests[0].contents[0].parts[1].inlineData.mimeType, 'image/png');
-  assert.match(requests[1].contents[0].parts[0].text, /visual reference/);
-  const result = calls.find(([method]) => method === 'sendDocument')[1];
-  assert.match(result.get('reply_markup'), /blueink:retry/);
-  assert.deepEqual(calls.at(-1), ['deleteMessage', { chat_id: 200, message_id: 11 }]);
-  const output = result.get('document');
-  assert.equal(output.name, 'blue-ink.png');
-  assert.equal(output.type, 'image/png');
-  assert.deepEqual([...decode(new Uint8Array(await output.arrayBuffer())).data.slice(0, 3)], [255, 255, 255]);
-  await setBlueInkAccess(env, 100, 200, false);
-  await handleBlueInkCallback(env, {
-    data: 'blueink:delete', from,
-    message: { chat, message_id: 12, from: { is_bot: true }, document: { file_name: output.name } }
-  }, store, telegram, async () => {});
-  assert.deepEqual(calls.at(-1), ['deleteMessage', { chat_id: 200, message_id: 12 }]);
+  assert.equal(requests.length, 1);
+  assert.match(calls.find(([method]) => method === 'sendMessage')[1].text, /обрезанный скриншот/);
+  assert.equal(calls.some(([method]) => method === 'sendDocument'), false);
+  assert.equal(calls.some(([method, args]) => method === 'deleteMessage' && args.message_id === 11), false);
 });
 
 test('retry deletes the previous PNG before opening a new upload', async t => {
@@ -112,20 +97,24 @@ test('retry deletes the previous PNG before opening a new upload', async t => {
     message: { chat: { type: 'private', id: 200 }, message_id: 12, from: { is_bot: true }, document: { file_name: 'blue-ink.png' } }
   }, store, telegram, async () => assert.fail('retry should open a new upload'));
   assert.deepEqual(calls[0], ['deleteMessage', { chat_id: 200, message_id: 12 }]);
-  assert.match(calls[1][1].text, /Пришлите фото/);
+  assert.match(calls[1][1].text, /Пришлите текст сообщением/);
   assert.deepEqual(calls[2], ['open', 13]);
 });
 
-test('standalone sketch is recolored at the same pixel positions without image generation', async t => {
+test('Gemini receives the actual screenshot as the reference for image editing', async t => {
   const env = fixture(t);
   await setBlueInkAccess(env, 100, 200, true);
   const input = encode({ width: 3, height: 1, channels: 1,
     data: Uint8Array.of(250, 18, 251) });
   const requested = [];
-  t.mock.method(globalThis, 'fetch', async url => {
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (url.startsWith('https://api.telegram.org/')) return new Response(input);
-    requested.push(url);
-    return Response.json({ candidates: [{ content: { parts: [{ text: 'DRAWING' }] } }] });
+    const payload = JSON.parse(options.body);
+    requested.push({ url, payload });
+    const part = requested.length === 1
+      ? { text: 'TRACE' }
+      : { inlineData: { mimeType: 'image/png', data: Buffer.from(input).toString('base64') } };
+    return Response.json({ candidates: [{ content: { parts: [part] } }] });
   });
   let result;
   const telegram = async (_env, name, data) => {
@@ -135,8 +124,11 @@ test('standalone sketch is recolored at the same pixel positions without image g
   await handleBlueInkUpload(env, {
     chat: { type: 'private', id: 200 }, from: { id: 200 }, message_id: 11, photo: [{ file_id: 'sketch' }]
   }, { async claimBlueInkUpload() { return { promptId: 10 }; } }, telegram);
-  assert.equal(requested.length, 1);
-  assert.match(requested[0], /flash-lite:generateContent/);
+  assert.equal(requested.length, 2);
+  assert.match(requested[0].url, /flash-lite:generateContent/);
+  assert.match(requested[1].url, /flash-lite-image:generateContent/);
+  assert.deepEqual(requested[1].payload.generationConfig.responseModalities, ['IMAGE']);
+  assert.deepEqual(Buffer.from(requested[1].payload.contents[0].parts[1].inlineData.data, 'base64'), Buffer.from(input));
   const { width, height, data } = decode(new Uint8Array(await result.arrayBuffer()));
   assert.deepEqual([width, height], [3, 1]);
   assert.deepEqual([...data.slice(0, 3), ...data.slice(6)], Array(6).fill(255));
@@ -155,4 +147,30 @@ test('white margins are cropped without scaling or distorting the strokes', () =
     if (result.data[pixel] < 255) bluePixels.push(pixel / 3);
   }
   assert.deepEqual(bluePixels, [8 * result.width + 8, 8 * result.width + 23]);
+});
+
+test('a command bypasses blue ink and typed text goes straight to the image model', async t => {
+  const env = fixture(t);
+  await setBlueInkAccess(env, 100, 200, true);
+  let claims = 0;
+  let sent = false;
+  const store = { async claimBlueInkUpload() { claims++; return { promptId: 10 }; } };
+  const chat = { type: 'private', id: 200 };
+  const message = { chat, from: { id: 200 }, message_id: 11 };
+  const telegram = async (_env, method) => {
+    if (method === 'sendDocument') sent = true;
+  };
+  const text = 'Доброе утро!\nИван Петров';
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.match(url, /flash-lite-image:generateContent/);
+    const payload = JSON.parse(options.body);
+    assert.deepEqual(payload.contents[0].parts[1], { text });
+    const part = { inlineData: { mimeType: 'image/png', data: Buffer.from(sample).toString('base64') } };
+    return Response.json({ candidates: [{ content: { parts: [part] } }] });
+  });
+  assert.equal(await handleBlueInkUpload(env, { ...message, text: '/start' }, store, telegram), false);
+  assert.equal(await handleBlueInkUpload(env, { ...message, text }, store, telegram), true);
+  assert.equal(claims, 1);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(sent, true);
 });
