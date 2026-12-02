@@ -70,7 +70,7 @@ test('a document never reaches rendering, even on duplicate delivery', async t =
     const payload = JSON.parse(options.body);
     requests.push(payload);
     assert.match(url, /flash-lite:generateContent/);
-    return Response.json({ candidates: [{ content: { parts: [{ text: 'OTHER' }] } }] });
+    return Response.json({ candidates: [{ content: { parts: [{ text: 'signature.' }] } }] });
   });
   const chat = { type: 'private', id: 200 };
   const from = { id: 200 };
@@ -78,7 +78,7 @@ test('a document never reaches rendering, even on duplicate delivery', async t =
   assert.equal(await handleBlueInkUpload(env, message, store, telegram), true);
   assert.equal(await handleBlueInkUpload(env, message, store, telegram), true);
   assert.equal(requests.length, 1);
-  assert.match(calls.find(([method]) => method === 'sendMessage')[1].text, /обрезанный скриншот/);
+  assert.match(calls.find(([method]) => method === 'sendMessage')[1].text, /распознал изображение как подпись/);
   assert.equal(calls.some(([method]) => method === 'sendDocument'), false);
   assert.equal(calls.some(([method, args]) => method === 'deleteMessage' && args.message_id === 11), false);
 });
@@ -173,4 +173,15 @@ test('a command bypasses blue ink and typed text goes straight to the image mode
   assert.equal(claims, 1);
   assert.equal(fetch.mock.callCount(), 1);
   assert.equal(sent, true);
+});
+
+test('pale blue background speckles cannot expand the cropped canvas', () => {
+  const width = 100;
+  const height = 80;
+  const pixels = new Uint8Array(width * height * 3).fill(255);
+  pixels.set([215, 228, 249], 0);
+  pixels.set([32, 74, 178], (40 * width + 50) * 3);
+  const result = decode(whiteAndBluePng(encode({ width, height, channels: 3, data: pixels })));
+  assert.deepEqual([result.width, result.height], [17, 17]);
+  assert.deepEqual([...result.data.slice(0, 3)], [255, 255, 255]);
 });
