@@ -1,4 +1,5 @@
 import { hasContractAccess, setContractAccess } from './contract-access.js';
+import { canTestPassportOcr, closePassportOcrTest, handlePassportOcrCallback, handlePassportOcrMessage } from './passport-ocr-pilot.js';
 import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromSbkts } from './contract-flow.js';
 import { canUseBlueInk, setBlueInkAccess } from './blue-ink-access.js';
 import { handleBlueInkCallback, handleBlueInkUpload } from './blue-ink.js';
@@ -223,6 +224,9 @@ async function personalMenuKeyboard(env, userId) {
     tools.push({ text: '📝 Договор', callback_data: 'contract:open' });
   }
   if (tools.length) keyboard.inline_keyboard.splice(-1, 0, tools);
+  if (canTestPassportOcr(env, userId)) {
+    keyboard.inline_keyboard.splice(-1, 0, [{ text: '🔎 Тест OCR паспорта', callback_data: 'passport-ocr:open' }]);
+  }
   return keyboard;
 }
 
@@ -3698,6 +3702,7 @@ async function closeBlueInkPrompt(env, userId) {
 }
 
 async function sendMenu(env, chatId, text = MENU_TEXT) {
+  await closePassportOcrTest(env, chatId);
   if (env.CONTRACT_SERVICE_TOKEN && Number(chatId) > 0) await closeContractDraft(env, chatId, telegram);
   await closeBlueInkPrompt(env, chatId);
   await clearSupportSession(env, chatId);
@@ -4989,6 +4994,7 @@ async function handleUpdate(env, update) {
     }
   }
   const adminId = String(env.ADMIN_ID || env.ADMIN_TELEGRAM_ID || '');
+  if (update.message && await handlePassportOcrMessage(env, update.message, telegram)) return;
   if (update.message && await handleContractMessage(env, update.message, telegram)) return;
   if (update.message && await handleServiceMessage(env, update.message, telegram)) return;
   if (update.message && await handleSupportMessage(env, update.message, telegram)) return;
@@ -5063,6 +5069,7 @@ async function handleUpdate(env, update) {
     return;
   }
   await telegram(env, 'answerCallbackQuery', { callback_query_id: query.id });
+  if (await handlePassportOcrCallback(env, query, telegram)) return;
   if (await handleContractCallback(env, query, telegram)) return;
   if (!query.message) return;
   if (query.message.chat.type === 'private') {
