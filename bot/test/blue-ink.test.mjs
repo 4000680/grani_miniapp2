@@ -101,16 +101,20 @@ test('retry deletes the previous PNG before opening a new upload', async t => {
   assert.deepEqual(calls[2], ['open', 13]);
 });
 
-test('standalone sketch is recolored at the same pixel positions without image generation', async t => {
+test('Gemini receives the actual screenshot as the reference for image editing', async t => {
   const env = fixture(t);
   await setBlueInkAccess(env, 100, 200, true);
   const input = encode({ width: 3, height: 1, channels: 1,
     data: Uint8Array.of(250, 18, 251) });
   const requested = [];
-  t.mock.method(globalThis, 'fetch', async url => {
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (url.startsWith('https://api.telegram.org/')) return new Response(input);
-    requested.push(url);
-    return Response.json({ candidates: [{ content: { parts: [{ text: 'TRACE' }] } }] });
+    const payload = JSON.parse(options.body);
+    requested.push({ url, payload });
+    const part = requested.length === 1
+      ? { text: 'TRACE' }
+      : { inlineData: { mimeType: 'image/png', data: Buffer.from(input).toString('base64') } };
+    return Response.json({ candidates: [{ content: { parts: [part] } }] });
   });
   let result;
   const telegram = async (_env, name, data) => {
@@ -120,8 +124,11 @@ test('standalone sketch is recolored at the same pixel positions without image g
   await handleBlueInkUpload(env, {
     chat: { type: 'private', id: 200 }, from: { id: 200 }, message_id: 11, photo: [{ file_id: 'sketch' }]
   }, { async claimBlueInkUpload() { return { promptId: 10 }; } }, telegram);
-  assert.equal(requested.length, 1);
-  assert.match(requested[0], /flash-lite:generateContent/);
+  assert.equal(requested.length, 2);
+  assert.match(requested[0].url, /flash-lite:generateContent/);
+  assert.match(requested[1].url, /flash-lite-image:generateContent/);
+  assert.deepEqual(requested[1].payload.generationConfig.responseModalities, ['IMAGE']);
+  assert.deepEqual(Buffer.from(requested[1].payload.contents[0].parts[1].inlineData.data, 'base64'), Buffer.from(input));
   const { width, height, data } = decode(new Uint8Array(await result.arrayBuffer()));
   assert.deepEqual([width, height], [3, 1]);
   assert.deepEqual([...data.slice(0, 3), ...data.slice(6)], Array(6).fill(255));
