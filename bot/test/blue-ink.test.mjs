@@ -97,7 +97,7 @@ test('retry deletes the previous PNG before opening a new upload', async t => {
     message: { chat: { type: 'private', id: 200 }, message_id: 12, from: { is_bot: true }, document: { file_name: 'blue-ink.png' } }
   }, store, telegram, async () => assert.fail('retry should open a new upload'));
   assert.deepEqual(calls[0], ['deleteMessage', { chat_id: 200, message_id: 12 }]);
-  assert.match(calls[1][1].text, /Напишите текст пальцем/);
+  assert.match(calls[1][1].text, /Пришлите текст сообщением/);
   assert.deepEqual(calls[2], ['open', 13]);
 });
 
@@ -147,4 +147,30 @@ test('white margins are cropped without scaling or distorting the strokes', () =
     if (result.data[pixel] < 255) bluePixels.push(pixel / 3);
   }
   assert.deepEqual(bluePixels, [8 * result.width + 8, 8 * result.width + 23]);
+});
+
+test('a command bypasses blue ink and typed text goes straight to the image model', async t => {
+  const env = fixture(t);
+  await setBlueInkAccess(env, 100, 200, true);
+  let claims = 0;
+  let sent = false;
+  const store = { async claimBlueInkUpload() { claims++; return { promptId: 10 }; } };
+  const chat = { type: 'private', id: 200 };
+  const message = { chat, from: { id: 200 }, message_id: 11 };
+  const telegram = async (_env, method) => {
+    if (method === 'sendDocument') sent = true;
+  };
+  const text = 'Доброе утро!\nИван Петров';
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.match(url, /flash-lite-image:generateContent/);
+    const payload = JSON.parse(options.body);
+    assert.deepEqual(payload.contents[0].parts[1], { text });
+    const part = { inlineData: { mimeType: 'image/png', data: Buffer.from(sample).toString('base64') } };
+    return Response.json({ candidates: [{ content: { parts: [part] } }] });
+  });
+  assert.equal(await handleBlueInkUpload(env, { ...message, text: '/start' }, store, telegram), false);
+  assert.equal(await handleBlueInkUpload(env, { ...message, text }, store, telegram), true);
+  assert.equal(claims, 1);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(sent, true);
 });
