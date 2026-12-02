@@ -5018,7 +5018,7 @@ async function handleUpdate(env, update) {
     } catch (error) { console.error('CRM reply handling failed', error); }
   }
   if (update.message?.chat?.type === 'private'
-    && (update.message.photo || update.message.document || update.message.text)
+    && (update.message.photo || update.message.document)
     && await handleBlueInkUpload(env, update.message, applicationsStub(env, update.message.from?.id), telegram)) return;
   if (update.message?.document) {
     if (isGroupChat(update.message.chat)) await offerGroupCalculation(env, update.message);
