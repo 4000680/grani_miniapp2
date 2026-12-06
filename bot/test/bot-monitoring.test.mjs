@@ -93,3 +93,33 @@ test('reporting a failed FTS result and retrying its delivery never repeats the 
  const rows=await listBotIncidents(env);assert.equal(rows.length,1);assert.equal(rows[0].code,'FTS_SOURCE_ERROR');
  assert.doesNotMatch(JSON.stringify(rows),/X7TEST/);
 });
+
+test('existing operation journals use indexes for the recurring deadline and cleanup queries', async t => {
+ const {env, sqlite} = fixture(t);
+ sqlite.exec(`CREATE TABLE bot_operations (
+  id TEXT PRIMARY KEY, section TEXT NOT NULL, user_id TEXT, stage TEXT NOT NULL,
+  started_at INTEGER NOT NULL, deadline_at INTEGER NOT NULL, state TEXT NOT NULL
+ )`);
+ const now = Date.now();
+ const expired = now - 31 * 86400000;
+ const insert = sqlite.prepare("INSERT INTO bot_operations VALUES (?, 'document', NULL, 'чтение PDF и расчёт', ?, ?, ?)");
+ for (let i = 0; i < 1900; i++) insert.run(`finished-${i}`, now, now, 'finished');
+ insert.run('expired-finished', expired, expired, 'finished');
+ insert.run('overdue-running', now, now - 60000, 'running');
+ insert.run('active-running', now, now + 60000, 'running');
+
+ const sent = [];
+ await pollBotMonitoring(env, async (_env, _method, data) => sent.push(data.text));
+
+ const lookup = sqlite.prepare("EXPLAIN QUERY PLAN SELECT * FROM bot_operations WHERE state='running' AND deadline_at<? LIMIT 20").get(now);
+ const cleanup = sqlite.prepare("EXPLAIN QUERY PLAN DELETE FROM bot_operations WHERE started_at<? AND state!='running'").get(now - 30 * 86400000);
+ assert.match(lookup.detail, /SEARCH bot_operations USING INDEX/);
+ assert.match(cleanup.detail, /SEARCH bot_operations USING INDEX/);
+ assert.equal(sent.length, 1);
+ assert.match(sent[0], /OPERATION_STALLED/);
+ const getState = id => sqlite.prepare('SELECT state FROM bot_operations WHERE id=?').get(id)?.state;
+ assert.equal(getState('overdue-running'), 'stalled');
+ assert.equal(getState('active-running'), 'running');
+ assert.equal(getState('expired-finished'), undefined);
+ assert.equal(getState('finished-0'), 'finished');
+});

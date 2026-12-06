@@ -22,6 +22,10 @@ async function schema(db) {
    id TEXT PRIMARY KEY, section TEXT NOT NULL, user_id TEXT, stage TEXT NOT NULL,
    started_at INTEGER NOT NULL, deadline_at INTEGER NOT NULL, state TEXT NOT NULL
   )`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_bot_operations_running_deadline
+   ON bot_operations(deadline_at) WHERE state='running'`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_bot_operations_cleanup_started
+   ON bot_operations(started_at) WHERE state!='running'`).run();
  })().catch(e=>{ready.delete(db);throw e}));
  return ready.get(db);
 }
