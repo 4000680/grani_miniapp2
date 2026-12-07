@@ -11,7 +11,8 @@ import {
   parseCbrCurrencyRate,
   parseCbrEuroRate,
   parseCurrencyAmount,
-  parsePositiveNumber
+  parsePositiveNumber,
+  selectPassengerPersonalUtil
 } from '../src/customs-calculation.js';
 
 const EURO = 97.7626;
@@ -166,4 +167,11 @@ test('курсы ЦБ учитывают номинал валюты, включ
   });
   assert.equal(convertCurrencyToRub(30000, parseCbrCurrencyRate(xml, 'USD')), 2525196);
   assert.equal(convertCurrencyToRub(50000000, parseCbrCurrencyRate(xml, 'KRW')), 3109925);
+});
+
+test('льготный таможенный расчёт использует ставки справочника в допустимом диапазоне', () => {
+  assert.equal(selectPassengerPersonalUtil(1500, 'old', 2026).amount, 5200);
+  assert.equal(selectPassengerPersonalUtil(3000, 'new', 2026).amount, 3400);
+  assert.equal(selectPassengerPersonalUtil(3001, 'old', 2026), null);
+  assert.equal(selectPassengerPersonalUtil(0, 'new', 2026), null);
 });

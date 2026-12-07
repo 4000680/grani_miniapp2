@@ -52,7 +52,8 @@ import {
   parseCbrCurrencyRate,
   parseCbrEuroRate,
   parseCurrencyAmount,
-  parsePositiveNumber
+  parsePositiveNumber,
+  selectPassengerPersonalUtil
 } from './customs-calculation.js';
 import { electricCustomsPowerDetails } from './electric-customs-flow.js';
 import {
@@ -414,10 +415,11 @@ function customsIntroKeyboard() {
   ], 'menu');
 }
 
-function customsResultKeyboard(firstRow = null) {
+function customsResultKeyboard(firstRow = null, backRow = null) {
   return {
     inline_keyboard: [
       ...(firstRow ? [firstRow] : []),
+      ...(backRow ? [backRow] : []),
       [
         { text: '🔄 Новый расчёт', callback_data: 'customs:result:new' },
         { text: '🏠 Главное меню', callback_data: 'customs:result:menu' }
@@ -465,6 +467,34 @@ function appendCustomsUtilSummary(lines, item, baseTotal) {
     );
   }
   lines.push('');
+}
+
+const PERSONAL_CUSTOMS_CONDITION = '<i>Для ввоза легкового автомобиля для личного пользования при подтверждённом праве на льготу. Объём до 3000 см³ включительно, расчётная мощность до 160 л. с. включительно.</i>';
+
+function personalCustomsTotalLines(util, duty, fee) {
+  return [
+    '',
+    `<b>Льготный утильсбор: ${formatMoney(util.amount)}</b>`,
+    `<b>Итого с льготным утильсбором: ${formatMoney(duty + fee + util.amount)}</b>`,
+    '',
+    PERSONAL_CUSTOMS_CONDITION,
+    CUSTOMS_EXPENSES_NOTE
+  ];
+}
+
+async function archivePersonalCustomsResult(env, userId, state, util, text) {
+  const { customsValue, customsDuty, customsFee, customsCcm } = state;
+  await saveApplication(env, userId, {
+    source: 'Таможенный расчёт',
+    calculationType: 'customs',
+    category: 'M1',
+    ccm: customsCcm,
+    customsValue: customsValue || null,
+    customsDuty,
+    customsFee,
+    utilAmount: util.amount,
+    amount: customsDuty + customsFee + util.amount
+  }, text, 'HTML');
 }
 
 function under3CustomsResultText(candidate, vehicle, customs, customsFee, util, euroRate, valueDetails) {
@@ -1399,13 +1429,15 @@ async function sendUnder3CatalogPrompt(env, chatId, userId = chatId, notice = ''
   lines.push(
     'Сначала найдём автомобиль в шаблоне СЭП.',
     '',
-    '<b>Введите марку, модель и год выпуска автомобиля.</b>'
+    '<b>Введите марку, модель и год выпуска автомобиля.</b>',
+    'Если право на льготу уже известно, выберите «Льготный утильсбор».'
   );
   const sent = await telegram(env, 'sendMessage', {
     chat_id: chatId,
     text: lines.join('\n'),
     parse_mode: 'HTML',
     reply_markup: customsKeyboard([
+      [{ text: 'Льготный утильсбор', callback_data: 'customs:under3:personal' }],
       [{ text: '🔄 Начать сначала', callback_data: 'customs:under3' }]
     ], 'customs:start')
   });
@@ -1533,6 +1565,50 @@ async function sendOver3CustomsFeePrompt(env, chatId, userId, result, state) {
   return sent;
 }
 
+function over3DutyResultLines(state) {
+  const { ageGroup, customsCcm, customsDuty, customsFee, customsFeeRange, customsEuroRate } = state;
+  const details = customsFeeRange
+    ? [`Диапазон таможенной стоимости: ${customsFeeRange}`]
+    : customsValueLines(state.customsEnteredValue, electricCustomsCurrency(state.customsCurrency),
+      state.customsCurrencyRate, state.customsValue);
+  const { euroPerCc } = calculatePassengerOver3({ ageGroup, engineCc: customsCcm, euroRate: customsEuroRate });
+  return [
+    `Возраст: ${ageGroup === '3-5' ? 'от 3 до 5 лет' : 'старше 5 лет'}`,
+    `Объём двигателя: ${customsCcm} см³`,
+    ...details,
+    `Ставка: ${euroPerCc} €/см³`,
+    `<b>Таможенная пошлина: ${formatMoney(customsDuty)}</b>`,
+    `Таможенный сбор за операции: ${formatMoney(customsFee)}`,
+    `<b>Таможенные платежи всего: ${formatMoney(customsDuty + customsFee)}</b>`,
+    `Курс евро ЦБ РФ: ${customsEuroRate.toFixed(4)} ₽`,
+    '',
+    customsFeeRange
+      ? '<i>Диапазон используется только для предварительного расчёта сбора. Итоговую таможенную стоимость определяет таможенный орган.</i>'
+      : '<i>Расчёт предварительный.</i>'
+  ];
+}
+
+async function sendOver3DutyResult(env, chatId, userId, state) {
+  const { customsDuty, customsCcm } = state;
+  const util = selectPassengerPersonalUtil(customsCcm, 'old');
+  const sent = await telegram(env, 'sendMessage', {
+    chat_id: chatId,
+    text: ['✅ <b>Таможенный платёж рассчитан</b>', '', ...over3DutyResultLines(state)].join('\n'),
+    parse_mode: 'HTML',
+    reply_markup: customsKeyboard([
+      ...(util ? [[{ text: 'Льготный утильсбор', callback_data: 'customs:over3:personal' }]] : []),
+      [{ text: 'Перейти к расчёту утильсбора', callback_data: `customs:catalog:${customsDuty}:${customsCcm}` }]
+    ], 'customs:over3')
+  });
+  await setCustomsState(env, userId, {
+    ...state,
+    stage: 'customs-duty-ready',
+    mode: 'passenger',
+    customsDutyMessageId: sent.message_id,
+    cleanupMessageIds: [sent.message_id]
+  });
+}
+
 async function showElectricCustomsCurrencyPrompt(env, message, candidate, requestedWeight = null, backCallback = 'catalog:back:search', sourceParsed = null) {
   return telegram(env, 'editMessageText', {
     chat_id: message.chat.id,
@@ -1630,6 +1706,83 @@ async function handleCustomsCallback(env, query) {
     await clearCustomsState(env, query.from?.id || message.chat.id);
     return sendCustomsIntro(env, message.chat.id);
   }
+  if (data === 'customs:over3:personal:edit') {
+    const userId = query.from?.id || message.chat.id;
+    const state = await getCustomsState(env, userId);
+    if (state?.stage !== 'customs-personal-ready' || state.customsDutyMessageId !== message.message_id) {
+      return sendCustomsNotice(env, message.chat.id, 'Откройте свежий результат таможенного расчёта.');
+    }
+    const { ageGroup, customsCcm: engineCc, customsDuty, customsEuroRate: euroRate, customsCurrency } = state;
+    await cleanupCustomsMessages(env, userId, message.chat.id);
+    const draft = { ageGroup, engineCc, customsDuty, euroRate };
+    if (state.customsFeeRange) {
+      return sendOver3CustomsFeePrompt(env, message.chat.id, userId, { duty: customsDuty }, draft);
+    }
+    const currency = electricCustomsCurrency(customsCurrency);
+    return sendCustomsPrompt(env, message.chat.id, [
+      `<b>Исправьте предполагаемую таможенную стоимость автомобиля в ${currency.name}.</b>`
+    ], `Стоимость в ${currency.code}`, { ...draft, currency: currency.code, stage: 'over3-value', backCallback: 'customs:over3' });
+  }
+  if (data === 'customs:over3:personal') {
+    const userId = query.from?.id || message.chat.id;
+    const state = await getCustomsState(env, userId);
+    const util = selectPassengerPersonalUtil(state?.customsCcm, 'old');
+    if (!util || state?.stage !== 'customs-duty-ready' || state.customsDutyMessageId !== message.message_id) {
+      return sendCustomsNotice(env, message.chat.id, 'Откройте свежий результат таможенного расчёта.');
+    }
+    const { customsDuty, customsFee, customsCcm } = state;
+    const text = [
+      '✅ <b>Предварительный таможенный расчёт</b>',
+      '',
+      ...over3DutyResultLines(state),
+      ...personalCustomsTotalLines(util, customsDuty, customsFee)
+    ].join('\n');
+    await telegram(env, 'editMessageText', {
+      chat_id: message.chat.id,
+      message_id: message.message_id,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: customsResultKeyboard([
+        { text: 'Перейти к расчёту утильсбора', callback_data: `customs:catalog:${customsDuty}:${customsCcm}` }
+      ], [{
+        text: state.customsFeeRange ? '← Исправить диапазон' : '← Исправить стоимость',
+        callback_data: 'customs:over3:personal:edit'
+      }])
+    });
+    await setCustomsState(env, userId, { ...state, stage: 'customs-personal-ready', cleanupMessageIds: [] });
+    return archivePersonalCustomsResult(env, userId, state, util, text);
+  }
+  const under3PersonalStep = data.match(/^customs:under3:personal:(currency|edit):(\d+(?:\.\d+)?)(?::(RUB|USD|EUR|CNY|KRW))?$/);
+  if (under3PersonalStep) {
+    const userId = query.from?.id || message.chat.id;
+    const ccm = Number(under3PersonalStep[2]);
+    if (!selectPassengerPersonalUtil(ccm, 'new')) return sendCustomsNotice(env, message.chat.id, 'Укажите объём двигателя до 3000 см³.');
+    await cleanupCustomsMessages(env, userId, message.chat.id);
+    if (under3PersonalStep[1] === 'currency') {
+      return sendCustomsCurrencyPrompt(env, message.chat.id, userId, 'under3-personal', [
+        `Объём двигателя: ${ccm} см³`
+      ], { engineCc: ccm }, 'customs:under3:personal');
+    }
+    const currency = electricCustomsCurrency(under3PersonalStep[3]);
+    if (!currency) return sendCustomsNotice(env, message.chat.id, 'Выберите валюту стоимости автомобиля.');
+    return sendCustomsPrompt(env, message.chat.id, [
+      `<b>Исправьте предполагаемую таможенную стоимость автомобиля в ${currency.name}.</b>`
+    ], `Стоимость в ${currency.code}`, {
+      engineCc: ccm, currency: currency.code, stage: 'under3-personal-value',
+      backCallback: `customs:under3:personal:currency:${ccm}`
+    });
+  }
+  if (data === 'customs:under3:personal') {
+    const userId = query.from?.id || message.chat.id;
+    await cleanupCustomsMessages(env, userId, message.chat.id);
+    return sendCustomsPrompt(env, message.chat.id, [
+      '<b>Льготный утильсбор для автомобиля до 3 лет</b>',
+      PERSONAL_CUSTOMS_CONDITION,
+      '',
+      '<b>Укажите точный объём двигателя в см³.</b>',
+      '<i>Например: 1998</i>'
+    ], 'Объём двигателя, см³', { stage: 'under3-personal-volume', backCallback: 'customs:under3' });
+  }
   const editUnder3Value = data.match(/^customs:under3:edit:(\d+):(\d+(?:\.\d+)?):(\d+(?:\.\d+)?):(RUB|USD|EUR|CNY|KRW)$/);
   if (editUnder3Value) {
     const userId = query.from?.id || message.chat.id;
@@ -1703,7 +1856,7 @@ async function handleCustomsCallback(env, query) {
       electricCurrency[3]
     );
   }
-  const customsCurrency = data.match(/^customs:currency:(under3|over3|pickup):(RUB|USD|EUR|CNY|KRW)$/);
+  const customsCurrency = data.match(/^customs:currency:(under3-personal|under3|over3|pickup):(RUB|USD|EUR|CNY|KRW)$/);
   if (customsCurrency) {
     const userId = query.from?.id || message.chat.id;
     const flow = customsCurrency[1];
@@ -1714,6 +1867,7 @@ async function handleCustomsCallback(env, query) {
     }
     const valueStage = {
       under3: 'under3-selected-value',
+      'under3-personal': 'under3-personal-value',
       over3: 'over3-value',
       pickup: 'pickup-value'
     }[flow];
@@ -1725,6 +1879,7 @@ async function handleCustomsCallback(env, query) {
     ], `Стоимость в ${currency.code}`, {
       ...state,
       stage: valueStage,
+      ...(flow === 'under3-personal' ? { backCallback: `customs:under3:personal:currency:${state.engineCc}` } : {}),
       currency: currency.code
     });
   }
@@ -1812,30 +1967,9 @@ async function handleCustomsCallback(env, query) {
       throw new Error('Шаг выбора диапазона устарел. Начните расчёт заново.');
     }
     await cleanupCustomsMessages(env, userId, message.chat.id);
-    const sent = await telegram(env, 'sendMessage', {
-      chat_id: message.chat.id,
-      text: [
-        '✅ <b>Таможенный платёж рассчитан</b>',
-        '',
-        `Возраст: ${ageGroup === '3-5' ? 'от 3 до 5 лет' : 'старше 5 лет'}`,
-        `Объём двигателя: ${ccm} см³`,
-        `Диапазон таможенной стоимости: ${bracket.label}`,
-        `Ставка: ${calculatePassengerOver3({ ageGroup, engineCc: ccm, euroRate: rate }).euroPerCc} €/см³`,
-        `<b>Таможенная пошлина: ${formatMoney(duty)}</b>`,
-        `Таможенный сбор за операции: ${formatMoney(bracket.fee)}`,
-        `<b>Таможенные платежи всего: ${formatMoney(duty + bracket.fee)}</b>`,
-        `Курс евро ЦБ РФ: ${rate.toFixed(4)} ₽`,
-        '',
-        '<i>Диапазон используется только для предварительного расчёта сбора. Итоговую таможенную стоимость определяет таможенный орган.</i>'
-      ].join('\n'),
-      parse_mode: 'HTML',
-      reply_markup: customsKeyboard([[{ text: 'Перейти к расчёту утильсбора', callback_data: `customs:catalog:${duty}:${ccm}` }]], 'customs:over3')
-    });
-    await setCustomsState(env, userId, {
-      stage: 'customs-duty-ready', mode: 'passenger', customsDuty: duty,
-      customsCcm: ccm, customsFee: bracket.fee, customsFeeRange: bracket.label,
-      customsEuroRate: rate, euroRate: rate,
-      cleanupMessageIds: [sent.message_id]
+    await sendOver3DutyResult(env, message.chat.id, userId, {
+      ageGroup, customsDuty: duty, customsCcm: ccm, customsFee: bracket.fee,
+      customsFeeRange: bracket.label, customsEuroRate: rate
     });
     return;
   }
@@ -2023,6 +2157,66 @@ async function handleCustomsReply(env, message) {
     return true;
   }
 
+  if (stage === 'under3-personal-volume') {
+    const ccm = parsePositiveNumber(message.text);
+    if (!selectPassengerPersonalUtil(ccm, 'new')) {
+      await sendCustomsNotice(env, message.chat.id, 'Укажите объём двигателя от 1 до 3000 см³. Например, 1998.');
+      return true;
+    }
+    await cleanupCustomsMessages(env, userId, message.chat.id);
+    await sendCustomsCurrencyPrompt(env, message.chat.id, userId, 'under3-personal', [
+      `Объём двигателя: ${ccm} см³`
+    ], { engineCc: ccm }, 'customs:under3:personal');
+    return true;
+  }
+
+  if (stage === 'under3-personal-value') {
+    const enteredValue = parseCurrencyAmount(message.text);
+    if (!enteredValue) {
+      await sendCustomsNotice(env, message.chat.id, 'Не удалось распознать стоимость. Напишите, например: 8 млн, 8m, 500 тыс. или 800 000.');
+      return true;
+    }
+    const ccm = parsePositiveNumber(state.engineCc);
+    const util = selectPassengerPersonalUtil(ccm, 'new');
+    if (!util) throw new Error('Для этого объёма нет льготной ставки.');
+    let valueDetails;
+    try {
+      valueDetails = await resolveCustomsValue(enteredValue, state.currency);
+    } catch (error) {
+      await sendCustomsNotice(env, message.chat.id, `Не удалось получить курс ЦБ РФ: ${escapeHtml(error.message || error)}. Попробуйте ещё раз позже.`);
+      return true;
+    }
+    const { valueRub: value, currency } = valueDetails;
+    const rate = await euroRate(env);
+    const customs = calculatePassengerUnder3({ customsValueRub: value, engineCc: ccm, euroRate: rate });
+    const fee = calculateCustomsProcessingFee(value);
+    const dutyRate = customs.selectedBy === 'minimum'
+      ? `${customs.minEuroPerCc} €/см³, курс ${rate.toFixed(4)} ₽`
+      : `${customs.percent}%`;
+    const text = [
+      '✅ <b>Полный расчёт автомобиля до 3 лет</b>',
+      '',
+      `Объём двигателя: ${ccm} см³`,
+      ...customsValueLines(enteredValue, currency, valueDetails.currencyRate, value),
+      `<b>Таможенная пошлина (${dutyRate}): ${formatMoney(customs.duty)}</b>`,
+      `Таможенный сбор за операции: ${formatMoney(fee)}`,
+      ...personalCustomsTotalLines(util, customs.duty, fee)
+    ].join('\n');
+    await cleanupCustomsMessages(env, userId, message.chat.id);
+    await telegram(env, 'sendMessage', {
+      chat_id: message.chat.id,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: customsResultKeyboard([
+        { text: '← Исправить стоимость', callback_data: `customs:under3:personal:edit:${ccm}:${currency.code}` }
+      ])
+    });
+    await archivePersonalCustomsResult(env, userId, {
+      customsValue: value, customsDuty: customs.duty, customsFee: fee, customsCcm: ccm
+    }, util, text);
+    return true;
+  }
+
   if (stage === 'under3-selected-volume') {
     const ccm = parsePositiveNumber(message.text);
     const rowIndex = Number(state.rowIndex);
@@ -2148,34 +2342,11 @@ async function handleCustomsReply(env, message) {
     const value = valueDetails.valueRub;
     const customsFee = calculateCustomsProcessingFee(value);
     const rate = parsePositiveNumber(state.euroRate) || await euroRate(env);
-    const result = calculatePassengerOver3({ ageGroup, engineCc: ccm, euroRate: rate });
     await cleanupCustomsMessages(env, userId, message.chat.id);
-    const sent = await telegram(env, 'sendMessage', {
-      chat_id: message.chat.id,
-      text: [
-        '✅ <b>Таможенный платёж рассчитан</b>',
-        '',
-        `Возраст: ${ageGroup === '3-5' ? 'от 3 до 5 лет' : 'старше 5 лет'}`,
-        `Объём двигателя: ${ccm} см³`,
-        ...customsValueLines(enteredValue, currency, valueDetails.currencyRate, value),
-        `Ставка: ${result.euroPerCc} €/см³`,
-        `<b>Таможенная пошлина: ${formatMoney(duty)}</b>`,
-        `Таможенный сбор за операции: ${formatMoney(customsFee)}`,
-        `<b>Таможенные платежи всего: ${formatMoney(duty + customsFee)}</b>`,
-        `Курс евро ЦБ РФ: ${rate.toFixed(4)} ₽`,
-        '',
-        '<i>Расчёт предварительный.</i>'
-      ].join('\n'),
-      parse_mode: 'HTML',
-      reply_markup: customsKeyboard([[{ text: 'Перейти к расчёту утильсбора', callback_data: `customs:catalog:${duty}:${ccm}` }]], 'customs:over3')
-    });
-    await setCustomsState(env, userId, {
-      stage: 'customs-duty-ready', mode: 'passenger', customsDuty: duty,
-      customsCcm: ccm, customsValue: value, customsFee,
+    await sendOver3DutyResult(env, message.chat.id, userId, {
+      ageGroup, customsDuty: duty, customsCcm: ccm, customsValue: value, customsFee,
       customsEnteredValue: enteredValue, customsCurrency: currency.code,
-      customsCurrencyRate: valueDetails.currencyRate,
-      customsEuroRate: rate,
-      cleanupMessageIds: [sent.message_id]
+      customsCurrencyRate: valueDetails.currencyRate, customsEuroRate: rate
     });
     return true;
   }
@@ -5165,7 +5336,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'd1-monitoring-indexes-v50' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'customs-personal-quick-v51' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {

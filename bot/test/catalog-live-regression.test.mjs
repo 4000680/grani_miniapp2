@@ -112,3 +112,13 @@ test('joined-number normalization is generic across brands', () => {
     assert.equal(first?.model.toUpperCase(),model,query);
   }
 });
+
+test('a bare numeric series chooses leading model numbers for the requested year', () => {
+  const series = listCatalogModifications(catalog, parseCatalogQuery('BMW 3 2022'));
+  assert.ok(series.some(item => item.model === '320I'));
+  assert.ok(series.some(item => item.model === '330D'));
+  assert.ok(series.every(item => /^3\d{2}/.test(item.model) && item.year === 2022));
+  assert.ok(series.length <= 25);
+  assert.ok(matches('BMW X3 2022').every(item => item.model.startsWith('X3')));
+  assert.equal(matches('BMW 320i 2022')[0].model, '320I');
+});

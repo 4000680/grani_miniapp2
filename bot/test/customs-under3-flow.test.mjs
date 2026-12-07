@@ -134,3 +134,103 @@ test('ошибки и ручные вводы сохраняют навигац�
   assert.match(source, /reply_markup: calculationNavigationKeyboard\(\)/);
   assert.match(source, /catalogWeightQuery: parsed/);
 });
+
+test('льготный таможенный расчёт работает из обеих возрастных веток без СЭП', async t => {
+  const { registerHooks } = await import('node:module');
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      return specifier === 'cloudflare:workers'
+        ? { url: 'data:text/javascript,export class DurableObject {}', shortCircuit: true }
+        : next(specifier, context);
+    }
+  });
+  const { default: worker } = await import('../src/index.js').finally(() => hooks.deregister());
+  let state = null;
+  let flow = null;
+  let sequence = 100;
+  const calls = [];
+  const archived = [];
+  const store = {
+    async touchProfile() {},
+    async getCustomsState() { return state; },
+    async setCustomsState(value) { state = value; },
+    async clearCustomsState() { state = null; },
+    async getMessageFlowState() { return flow; },
+    async setMessageFlowState(value) { flow = value; },
+    async clearMessageFlowState() { flow = null; },
+    async add(application) { archived.push(application); }
+  };
+  const env = {
+    EUR_RATE: '90.2736',
+    BOT_TOKEN: 'test',
+    WEBHOOK_SECRET: 'secret',
+    APPLICATIONS: { getByName: () => store }
+  };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.match(String(url), /^https:\/\/api\.telegram\.org\/bottest\//);
+    const method = String(url).split('/').at(-1);
+    const data = JSON.parse(options.body);
+    const id = method === 'editMessageText' ? data.message_id : ++sequence;
+    calls.push({ method, data, id });
+    return Response.json({ ok: true, result: { message_id: id } });
+  });
+  const chat = { id: 21, type: 'private' };
+  const from = { id: chat.id };
+  async function update(body) {
+    const tasks = [];
+    const response = await worker.fetch(new Request('https://test/webhook', {
+      method: 'POST',
+      headers: { 'x-telegram-bot-api-secret-token': 'secret' },
+      body: JSON.stringify(body)
+    }), env, { waitUntil: promise => tasks.push(promise) });
+    assert.equal(response.status, 200);
+    await Promise.all(tasks);
+    assert.ok(!calls.some(call => call.data.text?.startsWith('Не удалось выполнить действие')));
+  }
+  const callback = (data, messageId = calls.at(-1)?.id || 1) => update({
+    callback_query: { id: String(++sequence), from, data, message: { chat, message_id: messageId } }
+  });
+  const input = text => update({ message: { from, chat, text, message_id: ++sequence } });
+  const buttons = call => call.data.reply_markup.inline_keyboard.flat().map(button => button.callback_data);
+
+  await callback('customs:over3:3-5');
+  await input('1500');
+  await callback('customs:over3:fee:1200-2700');
+  const dutyCard = calls.at(-1);
+  assert.ok(buttons(dutyCard).includes('customs:over3:personal'));
+  await callback('customs:over3:personal', dutyCard.id - 1);
+  assert.equal(archived.length, 0);
+  await callback('customs:over3:personal', dutyCard.id);
+  const oldResult = calls.at(-1);
+  assert.equal(oldResult.id, dutyCard.id);
+  assert.match(oldResult.data.text, /Льготный утильсбор: 5\s200 ₽/);
+  assert.match(oldResult.data.text, /Итого с льготным утильсбором: 248\s939 ₽/);
+  assert.ok(buttons(oldResult).some(item => item.startsWith('customs:catalog:')));
+  assert.equal(archived[0].amount, 248939);
+  await callback('customs:over3:personal', dutyCard.id);
+  assert.equal(archived.length, 1);
+  await callback('customs:over3:personal:edit', oldResult.id);
+  assert.ok(buttons(calls.at(-1)).includes('customs:over3:fee:1200-2700'));
+  await callback('customs:over3:3-5');
+  await input('3001');
+  await callback('customs:over3:fee:1200-2700');
+  assert.ok(!buttons(calls.at(-1)).includes('customs:over3:personal'));
+
+  await callback('customs:under3');
+  assert.ok(buttons(calls.at(-1)).includes('customs:under3:personal'));
+  await callback('customs:under3:personal');
+  await input('3001');
+  assert.match(calls.at(-1).data.text, /от 1 до 3000/);
+  await input('1500');
+  assert.ok(buttons(calls.at(-1)).includes('customs:currency:under3-personal:RUB'));
+  await callback('customs:currency:under3-personal:RUB');
+  await input('1 млн');
+  assert.match(calls.at(-1).data.text, /Льготный утильсбор: 3\s400 ₽/);
+  assert.equal(archived[1].amount, archived[1].customsDuty + archived[1].customsFee + 3400);
+  assert.equal(archived.length, 2);
+  const newResult = calls.at(-1);
+  await callback('customs:under3:personal:edit:1500:RUB', newResult.id);
+  assert.match(calls.at(-1).data.text, /Исправьте предполагаемую таможенную стоимость/);
+  assert.ok(buttons(calls.at(-1)).includes('customs:under3:personal:currency:1500'));
+  assert.ok(!calls.some(call => call.method === 'deleteMessage' && [oldResult.id, newResult.id].includes(call.data.message_id)));
+});

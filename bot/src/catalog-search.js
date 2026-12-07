@@ -123,6 +123,21 @@ function scoreEntry(parsedQuery, entry, knownBrandMatch=null, vocabulary=null) {
   const queryTokens=searchTokens(parsedQuery.vehicleText), brand=knownBrandMatch||brandMatch(queryTokens,entry);
   const modelQuery=queryTokens.filter((_,index)=>index<brand.start||index>=brand.start+brand.count).flatMap(modelTokens);
   if (!modelQuery.length) return {score:brand.score*0.78,brandScore:brand.score,modelScore:0,exact:false,broad:true,strongMatches:0,relatedBrand:brand.related};
+  if (modelQuery.length === 1 && /^\d$/.test(modelQuery[0])) {
+    const digit = modelQuery[0];
+    const leadingToken = entry.modelTokens[0] || '';
+    const fullModel = entry.modelTokens.length === 1 && leadingToken === digit;
+    const matchesSeries = leadingToken === digit ||
+      (leadingToken.startsWith(digit) && /^\d{3}[a-z]*$/.test(leadingToken));
+    const modelScore = fullModel ? 1 : matchesSeries ? 0.8 : 0;
+    return {
+      score: brand.score * 0.4 + modelScore * 0.6,
+      brandScore: brand.score, modelScore, fullModel,
+      exact: matchesSeries && brand.score >= 0.86,
+      broad: false, strongMatches: Number(matchesSeries),
+      numericConflict: !matchesSeries, relatedBrand: brand.related
+    };
+  }
   const queryScores=modelQuery.map(token=>Math.max(0,...entry.modelTokens.map(candidate=>tokenSimilarity(token,candidate))));
   const candidateScores=entry.modelTokens.map(token=>Math.max(0,...modelQuery.map(candidate=>tokenSimilarity(token,candidate))));
   const queryCoverage=queryScores.reduce((s,v)=>s+v,0)/queryScores.length;

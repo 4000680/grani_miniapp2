@@ -1,3 +1,5 @@
+import { selectUtilRate } from '../../shared/util-rate-selector.js';
+
 const PASSENGER_UNDER_3 = [
   { maxEuro: 8500, percent: 54, minEuroPerCc: 2.5 },
   { maxEuro: 16700, percent: 48, minEuroPerCc: 3.5 },
@@ -64,6 +66,15 @@ function roundRubles(value) {
 export function calculateCustomsProcessingFee(customsValueRub) {
   const value = positiveNumber(customsValueRub, 'Таможенная стоимость');
   return CUSTOMS_PROCESSING_FEES_2026.find(item => value <= item.maxRub).fee;
+}
+
+export function selectPassengerPersonalUtil(engineCc, age, year) {
+  if (!Number.isFinite(engineCc) || engineCc <= 0 || engineCc > 3000) return null;
+  // The user selects this scenario only if the power and personal-import
+  // requirements are met. Use the upper edge of the eligible tariff bands.
+  return selectUtilRate({
+    category: 'M1', payer: 'personal', ccm: engineCc, powerKw: 117.68, age, year
+  });
 }
 
 export function calculatePassengerUnder3({ customsValueRub, engineCc, euroRate }) {
