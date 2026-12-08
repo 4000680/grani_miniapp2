@@ -63,7 +63,7 @@ export function createWebsiteApi({ databasePath, avcToken, lookup, readDocument 
     try {
       const url = new URL(incoming.url, 'http://localhost');
       const isFts = url.pathname === '/api/website/fts';
-      const calculator = url.pathname.match(/^\/api\/website\/util\/(document|declaration)$/);
+      const calculator = url.pathname.match(/^\/api\/website\/util\/(options|manual|document|declaration)$/);
       if (!isFts && !calculator) {
         outgoing.writeHead(404).end();
         return;

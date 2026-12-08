@@ -40,6 +40,22 @@ test('VPS handles site PDF requests and keeps VIN quota across a restart', async
 
   let base = await start();
   const origin = { Origin: 'https://grani-br.ru' };
+  const options = await fetch(base + '/api/website/util/options', { headers: origin });
+  assert.equal(options.status, 200);
+  assert.ok((await options.json()).rows.length > 0);
+
+  const manual = await fetch(base + '/api/website/util/manual', {
+    method: 'POST',
+    headers: { ...origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      category: 'M1', hybridType: 'combustion', year: '2025', ccm: '2000', engineKw: '205.94',
+    }),
+  });
+  assert.equal(manual.status, 200);
+  const calculation = await manual.json();
+  assert.equal(calculation.vehicle.totalKw, 205.94);
+  assert.ok(calculation.results[0].fees[0].amount > 0);
+
   const upload = new FormData();
   upload.set('file', new File(['%PDF-test'], 'synthetic.pdf', { type: 'application/pdf' }));
   const pdf = await fetch(base + '/api/website/util/document', {
