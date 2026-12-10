@@ -41,7 +41,9 @@ import {
   DocumentProcessingError,
   parseFlexibleDate,
   processVehicleDocument,
-  todayUtc
+  readPdf,
+  todayUtc,
+  vehicleDocumentType
 } from './document-processing.js';
 import {
   calculateCustomsProcessingFee,
@@ -3848,20 +3850,39 @@ function isPdfDocument(document) {
   return document && (document.mime_type === 'application/pdf' || /\.pdf$/i.test(document.file_name || ''));
 }
 
+async function downloadGroupPdf(env, document, task) {
+  const file = await task.run('получение файла из Telegram', signal =>
+    telegram(env, 'getFile', { file_id: document.file_id }, { signal }), 6000);
+  return task.run('скачивание PDF из Telegram', async signal => {
+    const response = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`, { signal });
+    if (!response.ok) throw new Error('Telegram не отдал файл для скачивания');
+    return new Uint8Array(await response.arrayBuffer());
+  }, 10000);
+}
+
 async function offerGroupCalculation(env, message) {
-  if (!isPdfDocument(message.document)) return;
-  const tooLarge = message.document.file_size > 20 * 1024 * 1024;
+  const document = message.document;
+  if (!isPdfDocument(document) || document.file_size > 20 * 1024 * 1024) return;
+  let type;
+  try {
+    const task = createDocumentTask();
+    const bytes = await downloadGroupPdf(env, document, task);
+    const pdf = await task.run('определение типа PDF', () => readPdf(bytes));
+    type = vehicleDocumentType(pdf);
+  } catch {
+    return;
+  }
+  if (!type) return;
   return telegram(env, 'sendMessage', {
     chat_id: message.chat.id,
-    text: tooLarge
-      ? '📄 PDF-файл больше 20 МБ — бот не сможет скачать его для расчёта.'
-      : '📄 PDF-документ получен. Рассчитать утилизационный сбор?',
+    text: type === 'sbkts' ? '📄 СБКТС' : '📄 Выписка ЭПТС',
+    ...(message.is_topic_message ? { message_thread_id: message.message_thread_id } : {}),
     reply_parameters: {
       message_id: message.message_id,
       allow_sending_without_reply: false
     },
-    reply_markup: tooLarge ? undefined : {
-      inline_keyboard: [[{ text: '🧮 Рассчитать утильсбор', callback_data: 'group:calculate' }]]
+    reply_markup: {
+      inline_keyboard: [[{ text: 'Рассчитать утильсбор', callback_data: 'group:calculate' }]]
     }
   });
 }
@@ -3890,12 +3911,7 @@ async function handleGroupCalculation(env, query) {
     const document = sourceMessage.document;
     if (document.file_size > 20 * 1024 * 1024) throw new Error('Файл больше 20 МБ');
     const task = createDocumentTask();
-    const file = await task.run('получение файла из Telegram', signal => telegram(env, 'getFile', { file_id: document.file_id }, { signal }), 6000);
-    const bytes = await task.run('скачивание PDF из Telegram', async signal => {
-      const response = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`, { signal });
-      if (!response.ok) throw new Error('Telegram не отдал файл для скачивания');
-      return new Uint8Array(await response.arrayBuffer());
-    }, 10000);
+    const bytes = await downloadGroupPdf(env, document, task);
     const { vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes));
     if (env.ANALYTICS_DB) {
       try { await createDocumentTask(1000).run('запись статистики документа', () => recordDocumentType(env.ANALYTICS_DB, query.from?.id, vehicle.type === 'sbkts' ? 'sbkts' : 'epts')); }
@@ -3918,13 +3934,7 @@ async function handleGroupCalculation(env, query) {
       stage: error.documentStage || null,
       message: controlled.message
     }));
-    await telegram(env, 'editMessageText', {
-      chat_id: botMessage.chat.id,
-      message_id: botMessage.message_id,
-      text: documentErrorText(controlled),
-      parse_mode: 'HTML',
-      reply_markup: { inline_keyboard: [] }
-    });
+    await deleteBotMessage(env, botMessage.chat.id, botMessage.message_id, 'Group calculation cleanup');
   }
 }
 
@@ -5401,7 +5411,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'catalog-assistance-v52' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'group-pdf-quiet-v53' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {

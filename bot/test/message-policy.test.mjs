@@ -137,3 +137,57 @@ test('group conversation and unrelated attachments bypass personal calculation f
   await context.handleUpdate({}, { callback_query: { message: { chat }, data: 'group:calculate' } });
   assert.deepEqual(calls, ['offer', 'calculate']);
 });
+
+test('group PDF offers are replies only for recognized certificates and extracts', async () => {
+  const calls = [];
+  let documentType = null;
+  const context = vm.createContext({
+    createDocumentTask: () => ({ run: async (_stage, action) => action() }),
+    readPdf: async () => ({}),
+    vehicleDocumentType: () => documentType,
+    fetch: async () => new Response(new Uint8Array([37, 80, 68, 70])),
+    telegram: async (_env, method, data) => {
+      if (method === 'getFile') return { file_path: 'sample.pdf' };
+      calls.push({ method, data });
+    }
+  });
+  const start = workerSource.indexOf('function isPdfDocument');
+  const end = workerSource.indexOf('async function handleGroupCalculation', start);
+  vm.runInContext(workerSource.slice(start, end), context);
+  const message = { chat: { id: -10 }, message_id: 17, document: { mime_type: 'application/pdf', file_id: 'sample' } };
+  await context.offerGroupCalculation({}, message);
+  assert.equal(calls.length, 0);
+  documentType = 'sbkts';
+  await context.offerGroupCalculation({}, message);
+  assert.equal(calls[0].data.text, '📄 СБКТС');
+  assert.equal(calls[0].data.reply_parameters.message_id, 17);
+  assert.equal(calls[0].data.reply_markup.inline_keyboard[0][0].callback_data, 'group:calculate');
+  documentType = 'epts';
+  await context.offerGroupCalculation({}, message);
+  assert.equal(calls[1].data.text, '📄 Выписка ЭПТС');
+  await context.offerGroupCalculation({}, { ...message, document: { ...message.document, file_size: 21 * 1024 * 1024 } });
+  assert.equal(calls.length, 2);
+});
+
+test('a failed group calculation removes its working message without posting an error', async () => {
+  const calls = [];
+  const context = vm.createContext({
+    isGroupChat: () => true,
+    isPdfDocument: () => true,
+    createDocumentTask: () => ({}),
+    downloadGroupPdf: async () => { throw new Error('PDF is unreadable'); },
+    controlledDocumentError: () => ({ code: 'DOCUMENT_TYPE_NOT_DETECTED' }),
+    reportBotIncident: async () => {},
+    console: { error() {} },
+    telegram: async (_env, method, data) => { calls.push({ method, data }); },
+    deleteBotMessage: async (_env, chat, id) => { calls.push({ method: 'deleteMessage', chat, id }); }
+  });
+  const start = workerSource.indexOf('async function handleGroupCalculation');
+  const end = workerSource.indexOf('async function closeBlueInkPrompt', start);
+  vm.runInContext(workerSource.slice(start, end), context);
+  await context.handleGroupCalculation({}, {
+    message: { chat: { id: -10 }, message_id: 18, reply_to_message: { document: {} } }
+  });
+  assert.deepEqual(calls.map(call => call.method), ['answerCallbackQuery', 'editMessageText', 'deleteMessage']);
+  assert.equal(calls.at(-1).id, 18);
+});

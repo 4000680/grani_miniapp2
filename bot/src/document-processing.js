@@ -327,10 +327,17 @@ function parseEpts(document) {
   };
 }
 
-export function parseVehicleDocument(document) {
+export function vehicleDocumentType(document) {
   const compact = normalize(document.text);
-  if (/СВИДЕТЕЛЬСТВО О БЕЗОПАСНОСТИ КОНСТРУКЦИИ/i.test(compact)) return parseSbkts(document);
-  if (/Выписка\s+из электронного паспорта транспортного средства/i.test(compact)) return parseEpts(document);
+  if (/СВИДЕТЕЛЬСТВО О БЕЗОПАСНОСТИ КОНСТРУКЦИИ/i.test(compact)) return 'sbkts';
+  if (/Выписка\s+из электронного паспорта транспортного средства/i.test(compact)) return 'epts';
+  return null;
+}
+
+export function parseVehicleDocument(document) {
+  const type = vehicleDocumentType(document);
+  if (type === 'sbkts') return parseSbkts(document);
+  if (type === 'epts') return parseEpts(document);
   throw new DocumentProcessingError('DOCUMENT_TYPE_NOT_DETECTED', 'Документ не похож на СБКТС или выписку ЭПТС');
 }
 
