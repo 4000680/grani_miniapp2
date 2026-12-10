@@ -233,6 +233,16 @@ export class ApplicationsStore extends DurableObject {
     await this.ctx.storage.delete('customs-state');
   }
 
+  async claimCatalogAiCard(messageId) {
+    return this.ctx.storage.transaction(async tx => {
+      const now = Date.now();
+      const previous = (await tx.get('catalog-ai-cards') || []).filter(card => card.expires > now);
+      if (previous.some(card => card.messageId === messageId)) return false;
+      await tx.put('catalog-ai-cards', [...previous.slice(-29), { messageId, expires: now + 3600000 }]);
+      return true;
+    });
+  }
+
   async openBlueInkUpload(promptId) {
     return this.ctx.storage.transaction(async tx => {
       const previous = await tx.get('blue-ink-prompt');

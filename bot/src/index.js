@@ -1,3 +1,4 @@
+import { catalogAiQuery, findCatalogWithAi } from './catalog-ai.js';
 import { hasContractAccess, setContractAccess } from './contract-access.js';
 import { canTestPassportOcr, closePassportOcrTest, handlePassportOcrCallback, handlePassportOcrMessage } from './passport-ocr-pilot.js';
 import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromSbkts } from './contract-flow.js';
@@ -769,10 +770,18 @@ function formatDocumentResult(vehicle, util, deadline = null, target = todayUtc(
 
 async function sendDocumentIdentity(env, chatId, vehicle, replyToMessageId = null, contractButton = null) {
   if (!vehicle.vin && !vehicle.surname && !contractButton) return null;
-  const identity = `${vehicle.vin || 'VIN не найден'} / ${vehicle.surname || 'фамилия не найдена'}`;
+  const vin = vehicle.vin || 'VIN не найден';
+  const surname = vehicle.surname || 'фамилия не найдена';
+  const isPrivateChat = Number(chatId) > 0;
+  let text = 'СБКТС распознано.';
+  if (vehicle.vin || vehicle.surname) {
+    text = isPrivateChat && vehicle.type === 'sbkts'
+      ? escapeHtml(`${surname} / ${vin}`)
+      : `<tg-spoiler>${escapeHtml(`${vin} / ${surname}`)}</tg-spoiler>`;
+  }
   const sent = await telegram(env, 'sendMessage', {
     chat_id: chatId,
-    text: vehicle.vin || vehicle.surname ? `<tg-spoiler>${escapeHtml(identity)}</tg-spoiler>` : 'СБКТС распознано.',
+    text,
     reply_markup: contractButton ? { inline_keyboard: [[contractButton]] } : undefined,
     parse_mode: 'HTML',
     reply_parameters: replyToMessageId ? {
@@ -781,7 +790,7 @@ async function sendDocumentIdentity(env, chatId, vehicle, replyToMessageId = nul
     } : undefined
   });
   if (env.APPLICATIONS) await offerFtsCheck(env, {
-    from: { id: chatId }, chat: { id: chatId, type: Number(chatId) > 0 ? 'private' : 'group' },
+    from: { id: chatId }, chat: { id: chatId, type: isPrivateChat ? 'private' : 'group' },
     message_id: sent.message_id, reply_markup: sent.reply_markup
   }, vehicle, telegram, { contractButton }).catch(() => console.error('FTS button could not be attached'));
   return sent;
@@ -3005,12 +3014,12 @@ async function showCatalogModification(env, message, brandIndex, modelIndex, yea
         catalogNavigationLine(source)
       ].join('\n'),
       parse_mode: 'HTML',
-      reply_markup: {
+      reply_markup: withCatalogAi(env, message, source, supportErrorKeyboard({
         inline_keyboard: [[
           { text: '← Назад', callback_data: `catalog:mods:${modificationsPage}` },
           { text: '🏠 Главное меню', callback_data: 'calc:menu' }
         ]]
-      }
+      }))
     });
     return;
   }
@@ -3138,6 +3147,50 @@ async function handleCatalogWeightReply(env, message) {
   return true;
 }
 
+function withCatalogAi(env, message, parsed, keyboard) {
+  if (!env.GEMINI_API_KEY || !env.APPLICATIONS || message.chat?.type !== 'private' || !catalogAiQuery(parsed)) return keyboard;
+  return { inline_keyboard: [[{ text: '✨ Помощь ИИ', callback_data: 'catalog:ai' }], ...keyboard.inline_keyboard] };
+}
+
+async function handleCatalogAi(env, query, parsed) {
+  const message = query.message;
+  const userId = query.from?.id;
+  const input = catalogAiQuery(parsed);
+  if (!input || !env.GEMINI_API_KEY || !userId || message.chat.type !== 'private' || message.chat.id !== userId) return;
+  const store = applicationsStub(env, userId);
+  if (!store || !await store.claimCatalogAiCard(message.message_id)) return;
+  await telegram(env, 'sendChatAction', { chat_id: message.chat.id, action: 'typing' })
+    .catch(() => {});
+  let results = [];
+  let failed = false;
+  try {
+    results = await findCatalogWithAi(env.GEMINI_API_KEY, await loadCatalog(env.CATALOG_URL), parsed);
+  } catch {
+    failed = true;
+  }
+  const navigation = results.length ? catalogSuggestionsKeyboard(results) : calculationWorkKeyboard();
+  const summary = results.length
+    ? 'ИИ нашёл возможные варианты в шаблоне СЭП. Выберите свой и сверьте мощность и массу по документам.'
+    : failed ? 'Помощь ИИ сейчас недоступна. Можно обратиться в техподдержку.'
+      : 'ИИ не нашёл подходящих вариантов в шаблоне СЭП. Обратитесь в техподдержку.';
+  const adminId = env.ADMIN_ID || env.ADMIN_TELEGRAM_ID;
+  const report = [
+    'Помощь ИИ в поиске СЭП',
+    'Запрос: ' + input,
+    ...(results.length ? results.map(item => `Найдено: ${item.brand} ${item.model}, ${item.year}`) : [summary])
+  ].join('\n');
+  await Promise.all([
+    telegram(env, 'editMessageText', {
+      chat_id: message.chat.id, message_id: message.message_id,
+      text: [summary, catalogNavigationLine(parsed)].join('\n\n'),
+      parse_mode: 'HTML',
+      reply_markup: results.length ? supportErrorKeyboard(navigation) : navigation
+    }),
+    ...(adminId ? [telegram(env, 'sendMessage', { chat_id: adminId, text: report })
+      .catch(() => console.error('catalog_ai_admin_report_failed'))] : [])
+  ]);
+}
+
 async function runCatalogTextSearch(env, message, parsed) {
   const userId = message.from?.id || message.chat.id;
   const previous = await getCustomsState(env, userId);
@@ -3149,6 +3202,8 @@ async function runCatalogTextSearch(env, message, parsed) {
     text: '🔎 Ищу автомобиль в шаблоне СЭП…'
   });
   await trackTemporaryMessage(env, userId, status.message_id);
+  const original = parsed.catalogOriginal || parsed;
+  const aiKeyboard = keyboard => withCatalogAi(env, message, original, keyboard);
   try {
     const catalog = await loadCatalog(env.CATALOG_URL);
     const brandResolution = resolveCatalogBrand(catalog, parsed);
@@ -3157,18 +3212,19 @@ async function runCatalogTextSearch(env, message, parsed) {
         chat_id: message.chat.id, message_id: status.message_id,
         text: 'Уточните марку автомобиля. Модель и год повторно вводить не нужно.\n\n' + catalogNavigationLine(parsed),
         parse_mode: 'HTML',
-        reply_markup: {inline_keyboard: [
+        reply_markup: aiKeyboard({inline_keyboard: [
           ...brandResolution.candidates.map(item => [{text:item.brand, callback_data:`catalog:brand:${item.brandIndex}`}]),
           ...catalogSearchKeyboard().inline_keyboard
-        ]}
+        ]})
       });
       return true;
     }
     if (brandResolution.status === 'none') {
       await telegram(env, 'editMessageText', {
         chat_id:message.chat.id, message_id:status.message_id,
-        text:'Не удалось определить марку автомобиля. Уточните марку, модель и год выпуска. Если поиск не работает, напишите в поддержку и приложите скриншот ошибки.',
-        reply_markup:supportErrorKeyboard(catalogSearchKeyboard())
+        text:'Не удалось определить марку автомобиля. Уточните марку, модель и год выпуска. Если поиск не работает, напишите в поддержку.\n\n' + catalogNavigationLine(original),
+        parse_mode:'HTML',
+        reply_markup:aiKeyboard(supportErrorKeyboard(catalogSearchKeyboard()))
       });
       return true;
     }
@@ -3187,9 +3243,11 @@ async function runCatalogTextSearch(env, message, parsed) {
             text: [
               'Найдено слишком много похожих вариантов.',
               '',
-              'Уточните модель, модификацию или год выпуска и повторите запрос.'
+              'Уточните модель, модификацию или год выпуска и повторите запрос.',
+              '', catalogNavigationLine(original)
             ].join('\n'),
-            reply_markup: calculationWorkKeyboard()
+            parse_mode: 'HTML',
+            reply_markup: aiKeyboard(calculationWorkKeyboard())
           });
           return true;
         }
@@ -3198,17 +3256,20 @@ async function runCatalogTextSearch(env, message, parsed) {
           message_id: status.message_id,
           text: catalogSuggestionsText(suggestions, parsed),
           parse_mode: 'HTML',
-          reply_markup: catalogSuggestionsKeyboard(suggestions)
+          reply_markup: aiKeyboard(catalogSuggestionsKeyboard(suggestions))
         });
         return true;
       }
       await telegram(env, 'editMessageText', {
         chat_id: message.chat.id,
         message_id: status.message_id,
-        text: 'Не нашёл автомобиль в шаблоне СЭП. Проверьте марку, модель и год выпуска.\nЗапрос: ' +
-          [parsed.vehicleText,parsed.year].filter(Boolean).join(' ') +
-          '\n\nНе получается выполнить поиск? Напишите в поддержку и приложите скриншот ошибки.',
-        reply_markup: calculationWorkKeyboard()
+        text: [
+          'Не нашёл автомобиль в шаблоне СЭП. Проверьте марку, модель и год выпуска.',
+          catalogNavigationLine(original),
+          'Если поиск не получается, напишите в поддержку.'
+        ].join('\n\n'),
+        parse_mode: 'HTML',
+        reply_markup: aiKeyboard(calculationWorkKeyboard())
       });
       return true;
     }
@@ -3300,6 +3361,7 @@ async function handleCatalogCallback(env, query) {
   const state = await getCustomsState(env, query.from?.id || message.chat.id);
   const sourceParsed = withCustomsState(catalogQueryFromNavigationMessage(message), state);
   if (query.data === 'catalog:noop') return;
+  if (query.data === 'catalog:ai') return handleCatalogAi(env, query, sourceParsed);
   if (query.data === 'catalog:upload') {
     await telegram(env,'editMessageText',{chat_id:message.chat.id,message_id:message.message_id,
       text:'Загрузите PDF-файл СБКТС или выписку ЭПТС.\n\n'+catalogNavigationLine(sourceParsed),parse_mode:'HTML',reply_markup:catalogSearchKeyboard()});
@@ -3324,7 +3386,7 @@ async function handleCatalogCallback(env, query) {
     const catalog = await loadCatalog(env.CATALOG_URL);
     const parsed = sourceParsed && selectCatalogBrandQuery(catalog, sourceParsed, Number(brandChoice[1]));
     if (!parsed) throw new Error('Не удалось восстановить выбранную марку. Повторите поиск.');
-    await runCatalogTextSearch(env, {chat:message.chat, from:query.from, text:parsed.vehicleText}, parsed);
+    await runCatalogTextSearch(env, {chat:message.chat, from:query.from, text:parsed.vehicleText}, {...parsed, catalogOriginal: sourceParsed});
     return;
   }
   const neighbor = query.data.match(/^catalog:neighbor:(\d+):(\d+):(\d{4}):(\d{4})$/);
@@ -5139,6 +5201,10 @@ async function handleAnalyticsAdminText(env, message) {
 }
 
 async function handleUpdate(env, update) {
+  if (isGroupChat(update.message?.chat)) {
+    await offerGroupCalculation(env, update.message);
+    return;
+  }
   const editorialMessage = update.message;
   const editorialParent = editorialMessage?.reply_to_message;
   const editorId = String(env.EDITORIAL_REVIEW_ADMIN_ID || env.ADMIN_ID || env.ADMIN_TELEGRAM_ID || '');
@@ -5192,8 +5258,7 @@ async function handleUpdate(env, update) {
     && (update.message.photo || update.message.document)
     && await handleBlueInkUpload(env, update.message, applicationsStub(env, update.message.from?.id), telegram)) return;
   if (update.message?.document) {
-    if (isGroupChat(update.message.chat)) await offerGroupCalculation(env, update.message);
-    else await handleDocument(env, update.message);
+    await handleDocument(env, update.message);
     return;
   }
   if (update.message?.text) {
@@ -5336,7 +5401,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'customs-personal-quick-v51' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'catalog-assistance-v52' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {

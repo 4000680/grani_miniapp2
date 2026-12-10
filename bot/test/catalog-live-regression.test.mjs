@@ -122,3 +122,28 @@ test('a bare numeric series chooses leading model numbers for the requested year
   assert.ok(matches('BMW X3 2022').every(item => item.model.startsWith('X3')));
   assert.equal(matches('BMW 320i 2022')[0].model, '320I');
 });
+
+test('selecting a brand within a glued model keeps the verified suffix', () => {
+  const input = parseCatalogQuery('Tumchi aionv 2025');
+  const aion = resolveCatalogBrand(catalog, input).candidates.find(item => item.brand === 'AION');
+  const selected = selectCatalogBrandQuery(catalog, input, aion.brandIndex);
+  const matches = listCatalogModifications(catalog, selected);
+  assert.deepEqual(matches.map(item => [item.brand, item.model, item.year]), [['AION', 'AION V', 2025]]);
+});
+
+test('catalog AI only offers file-backed modifications for the requested year', async t => {
+  const { findCatalogWithAi } = await import('../src/catalog-ai.js');
+  const request = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const prompt = JSON.parse(options.body).contents[0].parts[0].text;
+    assert.equal(prompt, 'TUMCHI AIONV 2025');
+    return Response.json({ candidates: [{
+      finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({
+        names: ['AION V', 'AION AION V', 'AION Made Up']
+      }) }] }
+    }] });
+  });
+  const result = await findCatalogWithAi('test', catalog, parseCatalogQuery('Tumchi aionv 2025'));
+  assert.deepEqual(result.map(item => [item.brand, item.model, item.year]), [['AION', 'AION V', 2025]]);
+  assert.deepEqual(await findCatalogWithAi('test', catalog, parseCatalogQuery('LSVXEABD3TN309343')), []);
+  assert.equal(request.mock.callCount(), 1);
+});

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isPermanentResultText } from '../src/message-policy.js';
+import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 
 const workerSource = await readFile(new URL('../src/index.js', import.meta.url), 'utf8');
@@ -79,4 +80,60 @@ test('controlled document errors keep retry, back and main-menu navigation', () 
   assert.match(workerSource, /Отправьте СБКТС или выписку ЭПТС в формате PDF\./);
   assert.match(workerSource, /showInfo\(env, message, 'pdf'\)/);
   assert.doesNotMatch(workerSource, /Убедитесь, что это СБКТС или выписка ЭПТС с текстовым слоем/);
+});
+
+test('private SBKTS identity is copyable and group and EPTS identities remain hidden', async () => {
+  const calls = [];
+  const context = vm.createContext({
+    escapeHtml: text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;'),
+    telegram: async (_env, method, data) => {
+      calls.push({ method, data });
+      return { message_id: 1 };
+    }
+  });
+  const start = workerSource.indexOf('async function sendDocumentIdentity');
+  const end = workerSource.indexOf('async function sendDeclarationVin', start);
+  vm.runInContext(workerSource.slice(start, end), context);
+  const vehicle = { type: 'sbkts', vin: 'X7TEST00000000001', surname: 'Тестов' };
+  await context.sendDocumentIdentity({}, 10, vehicle, 7);
+  assert.equal(calls.at(-1).data.text, 'Тестов / X7TEST00000000001');
+  assert.equal(calls.at(-1).data.reply_parameters.message_id, 7);
+
+  await context.sendDocumentIdentity({}, 10, { ...vehicle, surname: null });
+  assert.equal(calls.at(-1).data.text, 'фамилия не найдена / X7TEST00000000001');
+
+  await context.sendDocumentIdentity({}, -10, vehicle);
+  assert.equal(calls.at(-1).data.text, '<tg-spoiler>X7TEST00000000001 / Тестов</tg-spoiler>');
+
+  await context.sendDocumentIdentity({}, 10, { ...vehicle, type: 'epts' });
+  assert.equal(calls.at(-1).data.text, '<tg-spoiler>X7TEST00000000001 / Тестов</tg-spoiler>');
+});
+
+test('group conversation and unrelated attachments bypass personal calculation flows', async () => {
+  const calls = [];
+  const context = vm.createContext({
+    isGroupChat: chat => ['group', 'supergroup'].includes(chat?.type),
+    offerGroupCalculation: async (_env, message) => {
+      if (message.document?.mime_type === 'application/pdf') calls.push('offer');
+    },
+    handlePassportOcrMessage: async () => { throw new Error('personal flow reached'); },
+    handleGroupCalculation: async () => { calls.push('calculate'); },
+    telegram: async () => { throw new Error('unexpected group reply'); }
+  });
+  const start = workerSource.indexOf('async function handleUpdate');
+  vm.runInContext(workerSource.slice(start, workerSource.indexOf('\n}', start) + 2), context);
+  for (const type of ['group', 'supergroup']) {
+    const chat = { id: -10, type };
+    for (const payload of [
+      { text: 'Коллеги, добрый день!' },
+      { text: '1234', reply_to_message: { from: { is_bot: true }, text: 'Укажите объём' } },
+      { photo: [{ file_id: 'photo' }] },
+      { document: { mime_type: 'application/zip' } }
+    ]) await context.handleUpdate({}, { message: { chat, ...payload } });
+    assert.equal(calls.length, 0);
+  }
+  const chat = { id: -10, type: 'supergroup' };
+  await context.handleUpdate({}, { message: { chat, document: { mime_type: 'application/pdf' } } });
+  await context.handleUpdate({}, { callback_query: { message: { chat }, data: 'group:calculate' } });
+  assert.deepEqual(calls, ['offer', 'calculate']);
 });

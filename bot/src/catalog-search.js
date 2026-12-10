@@ -223,7 +223,17 @@ export function resolveCatalogBrand(catalog, parsedQuery) {
 export function selectCatalogBrandQuery(catalog, parsedQuery, brandIndex) {
   const candidate=resolveCatalogBrand(catalog,parsedQuery).candidates.find(item=>item.brandIndex===Number(brandIndex));
   if(!candidate)return null;
-  return {...parsedQuery,...parseCatalogQuery([candidate.brand,...candidate.remainingTokens,parsedQuery.year||''].join(' '))};
+  const tokens = searchTokens(parsedQuery.vehicleText);
+  const brandPrefix = searchTokens(candidate.brand).join('');
+  const suffixes = new Set(tokens.slice(1).map((_, index) => tokens.slice(index + 1).join('')));
+  const index = catalogIndex(catalog);
+  const embeddedModel = catalogEntriesForBrand(catalog, index, candidate.brandIndex).find(entry => {
+    const name = entry.modelTokens.join('');
+    return (!parsedQuery.year || entry.year === parsedQuery.year) &&
+      name.length > brandPrefix.length && name.startsWith(brandPrefix) && suffixes.has(name);
+  });
+  const model = embeddedModel ? [embeddedModel.model] : candidate.remainingTokens;
+  return {...parsedQuery,...parseCatalogQuery([candidate.brand,...model,parsedQuery.year||''].join(' '))};
 }
 
 function rankedEntries(catalog, parsedQuery, mode) {
