@@ -237,11 +237,16 @@ export function extractContractApplicant(document) {
   const applicant = normalize([pageValue(lines, label, 180), ...continuation].filter(Boolean).join(' '));
   const match = applicant.match(/^([\p{L}–-]+ [\p{L}–-]+ [\p{L}–-]+)(?:[,;]\s*|\s+|$)(.*)$/u);
   if (!match) return {};
-  const registration = match[2].replace(/^адрес\s+регистрации\s*[:：—-]\s*/i, '');
+  const remainder = match[2];
+  const registrationLabel = /(?:адрес\s+регистрации(?:\s+по\s+месту\s+жительства)?|адрес\s+места\s+жительства)\s*[:：—-]\s*/i;
+  const explicitAddress = registrationLabel.exec(remainder);
+  const registration = explicitAddress ? remainder.slice(explicitAddress.index + explicitAddress[0].length) : remainder;
   const address = registration
-    .split(/(?:фактический\s+адрес|адрес\s+фактического\s+проживания|электронная\s+почта|e-mail|телефон)\s*[:：]/i, 1)[0]
-    .replace(/[\s,;]+$/, '');
-  return { full_name: match[1], address };
+    .split(/(?:фактический\s+адрес|адрес\s+фактического\s+проживания|электронная\s+почта|e-mail|телефон(?:\s*[/⁄]\s*факс)?|факс)\s*[:：]|паспорт(?:\s|:|$)/i, 1)[0]
+    .replace(/[\s,;]+$/, '')
+    .trim();
+  const hasAddress = /\p{L}{2}/u.test(address) && !/^выдан(?:\s|:|$)/i.test(address);
+  return { full_name: match[1], address: hasAddress ? address : '' };
 }
 
 function parseSbkts(document) {
