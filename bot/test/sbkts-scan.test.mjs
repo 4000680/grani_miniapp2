@@ -62,3 +62,17 @@ test('the scanned parallel hybrid uses both motors on the continuation page', ()
   assert.equal(vehicle.issueDate.toISOString().slice(0, 10), '2026-12-10');
   assert.equal(vehicle.signatureCheck, undefined);
 });
+
+test('Gemini text numbers, decimal commas and printed category are validated', () => {
+  const vehicle = vehicleFromSbktsScan({ ...sample, category: 'М1', year: '2026', ccm: '1 498',
+    combustionKw: '115', maxMass: '2 705', hybridType: 'parallel', electric30MinKw: ['88', '32,5'] });
+  assert.equal(vehicle.totalKw, 235.5);
+  assert.equal(vehicle.ccm, 1498);
+  assert.equal(vehicle.maxMass, 2705);
+});
+
+test('Gemini HTTP errors have safe diagnostic codes without response contents', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'private value' }, { status: 400 }));
+  await assert.rejects(recognizeSbktsScan('mock', new Uint8Array([37,80,68,70]), 'application/pdf'),
+    error => error.code === 'SCAN_HTTP_400' && !error.message.includes('private value'));
+});

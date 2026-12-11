@@ -1,5 +1,5 @@
 import { canUseSbktsScan, setSbktsScanAccess } from './sbkts-scan-access.js';
-import { recognizeSbktsScan, sbktsScanMedia } from './sbkts-scan.js';
+import { recognizeSbktsScan, sbktsScanMedia, SbktsScanError } from './sbkts-scan.js';
 import { catalogAiQuery, findCatalogWithAi } from './catalog-ai.js';
 import { hasContractAccess, setContractAccess } from './contract-access.js';
 import { canTestPassportOcr, closePassportOcrTest, handlePassportOcrCallback, handlePassportOcrMessage } from './passport-ocr-pilot.js';
@@ -3824,20 +3824,36 @@ async function handleSbktsScan(env, query) {
     reply_markup: { inline_keyboard: [] }
   });
   const declarationState = await getCustomsState(env, userId);
+  let stage = 'скачивание PDF из Telegram';
   try {
-    const task = createDocumentTask(24000);
+    const task = createDocumentTask(26500);
     const bytes = await downloadTelegramDocument(env, offer.media, task);
-    const vehicle = await task.run('распознавание скана СБКТС в Gemini', signal =>
+    stage = 'распознавание скана СБКТС в Gemini';
+    const vehicle = await task.run(stage, signal =>
       recognizeSbktsScan(env.GEMINI_API_KEY, bytes, offer.media.mimeType, signal));
+    stage = 'расчёт по данным скана';
     const util = calculateUtil(vehicle);
     const deadline = vehicle.issueDate ? addWorkingDays(vehicle.issueDate, 5) : null;
     await finishDocumentCalculation(env, message, card, declarationState, vehicle, util, deadline);
   } catch (error) {
     const controlled = controlledDocumentError(error);
     if (await resolveDocumentClarification(env, message, card, declarationState, controlled)) return;
+    const scanError = error instanceof SbktsScanError;
+    const timeout = error.code === 'DOCUMENT_TIMEOUT';
+    const code = scanError || timeout ? error.code
+      : stage === 'распознавание скана СБКТС в Gemini' ? 'SCAN_NETWORK' : 'DOCUMENT_ERROR';
+    let detail = 'Не удалось рассчитать утильсбор по распознанным данным.';
+    if (scanError) detail = error.message;
+    else if (timeout) detail = 'Проверка скана заняла слишком много времени. Повторите попытку.';
+    else if (stage === 'скачивание PDF из Telegram') detail = 'Не удалось скачать скан из Telegram. Отправьте файл ещё раз.';
+    else if (code === 'SCAN_NETWORK') detail = 'Не удалось получить ответ Gemini. Попробуйте позже.';
+    else if (['ENGINE_POWER_NOT_DETECTED', 'HYBRID_TYPE_NOT_DETECTED', 'ELECTRIC_30MIN_POWER_NOT_DETECTED'].includes(controlled.code)) {
+      detail = controlled.message + '. Проверьте, что загружены все страницы СБКТС.';
+    }
+    await reportBotIncident(env, { section: 'sbkts_scan', userId, code, stage: error.documentStage || stage });
     await telegram(env, 'editMessageText', {
       chat_id: userId, message_id: card.message_id,
-      text: 'По скану не удалось надёжно распознать данные для расчёта. Загрузите более чёткий скан всех страниц СБКТС.',
+      text: `${detail}\nКод: ${code}`,
       reply_markup: documentErrorKeyboard()
     });
   }
@@ -5493,7 +5509,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'sbkts-gemini-scan-v54' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'sbkts-gemini-scan-v55' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {
