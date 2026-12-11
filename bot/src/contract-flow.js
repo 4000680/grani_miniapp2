@@ -10,6 +10,7 @@ const labels = {
   issued: 'Дата выдачи',
   issuer: 'Кем выдан'
 };
+const missingAddress = 'Адрес не определён. Заполните его в ДКП вручную.';
 const keys = Object.keys(labels);
 const passportKeys = keys.slice(2);
 
@@ -50,8 +51,18 @@ function valid(key, value) {
   return true;
 }
 
+function requiredFields(draft) {
+  return draft.fromEpts ? keys.filter(key => key !== 'address') : keys;
+}
+
+function contractComplete(draft) {
+  return requiredFields(draft).every(key => valid(key, draft.fields[key]));
+}
+
 function manualFields(draft) {
-  return ['passport', 'issuer', 'issued', ...['full_name', 'address'].filter(key => !valid(key, draft.fields[key]))];
+  const applicantFields = draft.fromEpts ? ['full_name']
+    : ['full_name', 'address'].filter(key => !valid(key, draft.fields[key]));
+  return ['passport', 'issuer', 'issued', ...applicantFields];
 }
 
 const manualLabels = { ...labels, passport: 'Серия и номер', issued: 'Дата выдачи (ДД.ММ.ГГГГ)' };
@@ -140,15 +151,21 @@ function promptPassport(send, env, userId, draft) {
 }
 
 async function review(send, env, chatId, draft, note = '') {
-  const complete = keys.every(key => valid(key, draft.fields[key]));
+  const complete = contractComplete(draft);
   return show(send, env, chatId, { ...draft, stage: 'review', field: null }, [
     note, draft.template === 'tr24' ? 'Договор TR-24' : 'Договор ЛОГ', '',
-    ...keys.map(key => `${labels[key]}: ${draft.fields[key] || 'не заполнено'}`)
+    ...requiredFields(draft).map(key => `${labels[key]}: ${draft.fields[key] || 'не заполнено'}`),
+    draft.fromEpts ? missingAddress : ''
   ].filter(Boolean).join('\n'), [
     ...(complete ? [[button(draft, 'Подтвердить и получить Word', 'confirm')]] : []),
     [button(draft, complete ? 'Изменить паспортные данные' : 'Ввести вручную', 'manual'), button(draft, 'Загрузить паспорт', 'photo')],
     ...(draft.applicantFromScan ? [[button(draft, 'Изменить ФИО и адрес', 'applicant')]] : [])
   ], draft.preview);
+}
+
+export async function offerContractFromEpts(env, userId) {
+  return await canFillContract(env, userId)
+    ? { text: '📝 Заполнить договор', callback_data: 'contract:epts' } : null;
 }
 
 export async function offerContractFromSbkts(env, userId, document) {
@@ -178,7 +195,8 @@ export async function handleContractCallback(env, query, send) {
   if (!isPrivateOwner(query.message, userId) || !await canFillContract(env, userId)) return true;
   const store = flowStore(env, userId);
   const sbkts = query.data.match(/^contract:sbkts:([0-9a-f-]{36})$/);
-  if (query.data === 'contract:open' || sbkts) {
+  const fromEpts = query.data === 'contract:epts';
+  if (query.data === 'contract:open' || sbkts || fromEpts) {
     const source = sbkts
       ? await env.APPLICATIONS.getByName(`contract-sbkts:${userId}:${sbkts[1]}`).getContractDraft()
       : null;
@@ -188,7 +206,7 @@ export async function handleContractCallback(env, query, send) {
     }
     const previous = await store.getContractDraft();
     const initial = {
-      id: crypto.randomUUID().slice(0, 12), stage: source ? 'template' : 'choose-template',
+      id: crypto.randomUUID().slice(0, 12), stage: source || fromEpts ? 'template' : 'choose-template', fromEpts,
       fields: source?.fields || {}, applicantFromScan: source?.applicantFromScan === true
     };
     const draft = await show(send, env, userId, initial, 'Какой договор заполнить?', [
@@ -225,12 +243,14 @@ export async function handleContractCallback(env, query, send) {
     draft = await show(send, env, userId, { ...draft, stage: 'manual', manualFields: fields },
       ['Отправьте одним сообщением, по одной строке на пункт:', ...fields.map(key => manualLabels[key])].join('\n'),
       [[button(draft, 'Загрузить паспорт', 'photo')]], draft.preview);
-  } else if (draft.stage === 'review' && action === 'confirm' && keys.every(key => valid(key, draft.fields[key]))) {
+  } else if (draft.stage === 'review' && action === 'confirm' && contractComplete(draft)) {
     if (!await store.claimContractDraft(draft.id, 'review', 'sending')) return true;
     try {
-      const response = await service(env, '/render', JSON.stringify({ template: draft.template, fields: draft.fields }), 'application/json');
+      const fields = draft.fromEpts ? { ...draft.fields, address: '________________________' } : draft.fields;
+      const response = await service(env, '/render', JSON.stringify({ template: draft.template, fields }), 'application/json');
       const body = new FormData();
       body.set('chat_id', String(userId));
+      if (draft.fromEpts) body.set('caption', missingAddress);
       body.set('reply_markup', JSON.stringify({ inline_keyboard: [[
         { text: '📝 Заполнить новый', callback_data: 'contract:open' },
         { text: '🏠 Главное меню', callback_data: 'calc:result:menu' }
@@ -332,9 +352,10 @@ export async function handleContractMessage(env, message, send) {
       const bytes = await photo.arrayBuffer();
       if (bytes.byteLength > maxPassportBytes) throw new Error('Image too large');
       failureMessage = 'Сервис распознавания не смог обработать файл. Попробуйте фото или введите данные вручную.';
-      const fields = await recognizeContractPassport(env, bytes);
+      const fields = await recognizeContractPassport(env, bytes, { includeFullName: draft.fromEpts === true });
       if (!await store.claimContractDraft(draft.id, 'reading', 'photo')) return true;
-      const recognized = passportKeys.filter(key => typeof fields[key] === 'string' && valid(key, fields[key]));
+      const expected = draft.fromEpts ? [...passportKeys, 'full_name'] : passportKeys;
+      const recognized = expected.filter(key => typeof fields[key] === 'string' && valid(key, fields[key]));
       for (const key of recognized) {
         if (!draft.fields[key]) draft.fields[key] = fields[key];
       }

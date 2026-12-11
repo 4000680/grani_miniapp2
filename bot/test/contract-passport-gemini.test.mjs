@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PDFDocument } from 'pdf-lib';
 import UTIF from 'utif';
-import { handleContractCallback, handleContractMessage } from '../src/contract-flow.js';
+import { handleContractCallback, handleContractMessage, offerContractFromEpts } from '../src/contract-flow.js';
 
 const passport = { series: '0012', number: '003456', issued: '17.02.2020', issuer: 'Тестовый отдел МВД' };
 const applicant = { full_name: 'Тестов Иван Иванович', address: 'Москва, Тестовая улица, дом 1' };
@@ -23,6 +23,7 @@ function flow() {
         draft.stage = to;
         return true;
       },
+      saveContractDraft: async saved => { draft = saved; },
       updateContractDraft: async updated => { draft = updated; },
       clearContractDraft: async () => { const prior = draft; draft = null; return prior; }
     }) }
@@ -40,9 +41,13 @@ function flow() {
     upload(document) {
       return handleContractMessage(env, { ...message, ...(document ? { document } : { photo: [{ file_id: 'photo' }] }) }, send);
     },
-    confirm() {
-      return handleContractCallback(env, { from: message.from, message, data: 'contract:test-draft:confirm' }, send);
+    press(action) {
+      return handleContractCallback(env, { from: message.from, message, data: action }, send);
     },
+    confirm() {
+      return this.press(`contract:${draft.id}:confirm`);
+    },
+    get draftId() { return draft.id; },
     env,
     notices,
     fields: () => draft.fields
@@ -78,6 +83,7 @@ test('reads passport in Worker and renders Word on VPS only after confirmation',
   assert.equal(new Headers(calls[0].options.headers).get('x-goog-api-key'), 'test-gemini');
   const input = JSON.parse(calls[0].options.body);
   assert.equal(input.contents[0].parts[0].inlineData.mimeType, 'image/jpeg');
+  assert.equal(Object.hasOwn(input.generationConfig.responseJsonSchema.properties, 'full_name'), false);
   assert.equal(input.contents[0].parts[0].inlineData.data, '/9j/2Q==');
   assert.deepEqual(bot.fields(), { ...applicant, ...passport });
   assert.match(bot.notices.at(-1).body.text, /0012/);
@@ -131,4 +137,40 @@ test('Gemini HTTP failure preserves the draft and allows manual entry', async t 
   assert.match(bot.notices.at(-1).body.text, /HTTP 429/);
   assert.doesNotMatch(bot.notices.at(-1).body.text, /provider detail/);
   assert.match(JSON.stringify(bot.notices.at(-1).body.reply_markup), /:manual/);
+});
+
+test('the EPTS button opens a contract that gets the full name from the passport and leaves a line for the address', async t => {
+  const bot = flow();
+  assert.equal(await offerContractFromEpts(bot.env, 456), null);
+  const offer = await offerContractFromEpts(bot.env, 123);
+  await bot.press(offer.callback_data);
+  await bot.press(`contract:${bot.draftId}:log`);
+  assert.match(bot.notices.at(-1).body.text, /Загрузите паспорт/);
+  const fields = { ...passport, full_name: applicant.full_name };
+  const calls = mockProviders(t, jpeg, geminiResponse(fields));
+  await bot.upload();
+  const schema = JSON.parse(calls[0].options.body).generationConfig.responseJsonSchema;
+  assert.ok(schema.required.includes('full_name'));
+  assert.equal(Object.hasOwn(schema.properties, 'address'), false);
+  assert.deepEqual(bot.fields(), fields);
+  assert.match(bot.notices.at(-1).body.text, /Адрес не определён/);
+  assert.match(JSON.stringify(bot.notices.at(-1).body.reply_markup), /:confirm/);
+  await bot.confirm();
+  const request = JSON.parse(calls[1].options.body);
+  assert.equal(request.template, 'log');
+  assert.match(request.fields.address, /^_+$/);
+  assert.equal(request.fields.full_name, applicant.full_name);
+  const delivered = bot.notices.find(event => event.method === 'sendDocument');
+  assert.match(delivered.body.get('caption'), /Заполните его в ДКП вручную/);
+});
+
+test('a missing full name still prevents issuing the EPTS contract', async t => {
+  const bot = flow();
+  await bot.press((await offerContractFromEpts(bot.env, 123)).callback_data);
+  await bot.press(`contract:${bot.draftId}:tr24`);
+  const calls = mockProviders(t, jpeg, geminiResponse({ ...passport, full_name: null }));
+  await bot.upload();
+  assert.doesNotMatch(JSON.stringify(bot.notices.at(-1).body.reply_markup), /:confirm/);
+  await bot.confirm();
+  assert.equal(calls.length, 1);
 });

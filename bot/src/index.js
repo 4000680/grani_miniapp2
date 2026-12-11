@@ -3,7 +3,7 @@ import { recognizeSbktsScan, sbktsScanMedia, SbktsScanError } from './sbkts-scan
 import { catalogAiQuery, findCatalogWithAi } from './catalog-ai.js';
 import { hasContractAccess, setContractAccess } from './contract-access.js';
 import { canTestPassportOcr, closePassportOcrTest, handlePassportOcrCallback, handlePassportOcrMessage } from './passport-ocr-pilot.js';
-import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromApplicant, offerContractFromSbkts } from './contract-flow.js';
+import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromApplicant, offerContractFromEpts, offerContractFromSbkts } from './contract-flow.js';
 import { canUseBlueInk, setBlueInkAccess } from './blue-ink-access.js';
 import { handleBlueInkCallback, handleBlueInkUpload } from './blue-ink.js';
 import { reportBotIncident, monitorBotOperation, pollBotMonitoring, listBotIncidents, incidentText } from './bot-monitoring.js';
@@ -785,7 +785,7 @@ async function sendDocumentIdentity(env, chatId, vehicle, replyToMessageId = nul
   const vin = vehicle.vin || 'VIN не найден';
   const surname = vehicle.surname || 'фамилия не найдена';
   const isPrivateChat = Number(chatId) > 0;
-  let text = 'СБКТС распознано.';
+  let text = vehicle.type === 'epts' ? 'ЭПТС распознано.' : 'СБКТС распознано.';
   if (vehicle.vin || vehicle.surname) {
     text = isPrivateChat && vehicle.type === 'sbkts'
       ? escapeHtml(`${surname} / ${vin}`)
@@ -3903,9 +3903,11 @@ async function handleDocument(env, message) {
     }, 10000);
     const checkSignature = message.chat.type === 'private' && await task.run('проверка доступа к подписи', () => canCheckSignature(env, message.from?.id), 1500).catch(() => false);
     const { document: parsedDocument, vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes, new Date(), { checkSignature }));
-    const contractButton = vehicle.type === 'sbkts' && message.chat.type === 'private' && String(message.chat.id) === String(userId)
-      ? await offerContractFromSbkts(env, userId, parsedDocument).catch(() => null)
-      : null;
+    let contractButton = null;
+    if (message.chat.type === 'private' && String(message.chat.id) === String(userId)) {
+      if (vehicle.type === 'sbkts') contractButton = await offerContractFromSbkts(env, userId, parsedDocument).catch(() => null);
+      if (vehicle.type === 'epts') contractButton = await offerContractFromEpts(env, userId).catch(() => null);
+    }
     await finishDocumentCalculation(env, message, status, { ...declarationState, contractButton }, vehicle, util, deadline);
   } catch (error) {
     const controlled = controlledDocumentError(error);
@@ -4553,7 +4555,7 @@ async function promptDeclarationFtsName(env, chatId, userId, state, workingMessa
   const reply_markup = next.vehicle.vin
     ? declarationKeyboard([], next.backFromFts || 'declaration:back:start')
     : confirmationKeyboard;
-  if (next.vehicle.type === 'sbkts' && next.contractButton && await canFillContract(env, userId)) {
+  if (next.contractButton && await canFillContract(env, userId)) {
     reply_markup.inline_keyboard.push([next.contractButton]);
   }
   const baseUtilLines = (next.util || []).map(item =>
@@ -5511,7 +5513,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'catalog-ai-v59' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'epts-contract-v60' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {
