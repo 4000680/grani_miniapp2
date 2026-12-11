@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { sbktsScanMedia, recognizeSbktsScan, vehicleFromSbktsScan } from '../src/sbkts-scan.js';
-import { offerContractFromSbkts } from '../src/contract-flow.js';
+import { canFillContract, handleContractCallback, handleContractMessage, offerContractFromApplicant } from '../src/contract-flow.js';
 import { calculateUtil } from '../src/document-processing.js';
 
 const sample = { isSbkts: true, category: 'M1', year: 2025, brand: 'TEST', model: 'CAR',
@@ -16,7 +16,8 @@ test('an OCR result is validated and calculated by the normal calculator', async
     assert.equal(body.contents[0].parts[0].inlineData.mimeType, 'application/pdf');
     return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(sample) }] } }] });
   });
-  const result = await recognizeSbktsScan('mock', new Uint8Array([37,80,68,70]), 'application/pdf');
+  const { vehicle: result, applicant } = await recognizeSbktsScan('mock', new Uint8Array([37,80,68,70]), 'application/pdf');
+  assert.equal(applicant, null);
   assert.equal(result.totalKw, 120);
   assert.equal(result.ccm, 1998);
   assert.ok(calculateUtil(result, new Date('2026-12-11'))[0].commercial > 0);
@@ -27,18 +28,40 @@ test('an OCR result is validated and calculated by the normal calculator', async
   assert.equal(sbktsScanMedia({ document: { file_id: 'archive', mime_type: 'application/zip' } }), null);
 });
 
-test('a scan offers the contract only with access and consumes each scan offer once', async () => {
+test('a scan offers the contract only with access and consumes each scan offer once', async t => {
   let allowed = false;
   let offer = { sourceId: 31, media: { mimeType: 'image/png' } };
   let requests = 0;
   const shownButtons = [];
+  const applicant = { full_name: 'Тестов Иван Иванович', address: 'г. Тестовый, ул. Примерная, д. 1' };
+  t.mock.method(globalThis, 'fetch', async (_url, request) => {
+    requests++;
+    const body = JSON.parse(request.body);
+    const properties = body.generationConfig.responseJsonSchema.properties;
+    assert.equal(Object.hasOwn(properties, 'applicantFullName'), contractAllowed);
+    assert.equal(Object.hasOwn(properties, 'applicantRegistrationAddress'), contractAllowed);
+    return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({
+      ...sample, applicantFullName: applicant.full_name, applicantRegistrationAddress: applicant.address
+    }) }] } }] });
+  });
   const savedDrafts = [];
+  const contractStores = new Map();
+  let sentMessageId = 90;
+  const send = async () => ({ message_id: sentMessageId++ });
   let contractAllowed = true;
   const env = {
     GEMINI_API_KEY: 'mock',
     CONTRACT_SERVICE_URL: 'https://example.test',
     CONTRACT_SERVICE_TOKEN: 'synthetic',
-    APPLICATIONS: { getByName: () => ({ saveContractDraft: async draft => savedDrafts.push(draft) }) },
+    APPLICATIONS: { getByName: name => ({
+      saveContractDraft: async draft => {
+        contractStores.set(name, draft);
+        if (name.startsWith('contract-sbkts:')) savedDrafts.push(draft);
+      },
+      getContractDraft: async () => contractStores.get(name),
+      trackContractMessage: async () => true,
+      updateContractDraft: async draft => { contractStores.set(name, draft); }
+    }) },
     ANALYTICS_DB: { prepare: () => ({
       run: async () => {},
       bind: () => ({ first: async () => ({ enabled: Number(contractAllowed) }) })
@@ -51,10 +74,14 @@ test('a scan offers the contract only with access and consumes each scan offer o
     getCustomsState: async () => null,
     createDocumentTask: () => ({ run: (_stage, action) => action() }),
     downloadTelegramDocument: async () => new Uint8Array([1]),
-    recognizeSbktsScan: async () => { requests++; return { issueDate: null }; },
+    recognizeSbktsScan,
+    canFillContract,
+    addWorkingDays: date => date,
+    controlledDocumentError: error => { throw error; },
     calculateUtil: () => ['result'],
-    offerContractFromSbkts,
-    finishDocumentCalculation: async (_env, message, _status, state) => {
+    offerContractFromApplicant,
+    finishDocumentCalculation: async (_env, message, _status, state, vehicle) => {
+      assert.equal(vehicle.applicant, undefined);
       assert.equal(message.message_id, 31);
       shownButtons.push(state?.contractButton);
     }
@@ -69,13 +96,29 @@ test('a scan offers the contract only with access and consumes each scan offer o
   await Promise.all([1, 2].map(() => context.handleSbktsScan(env, query)));
   assert.equal(requests, 1);
   assert.match(shownButtons[0]?.callback_data || '', /^contract:sbkts:[0-9a-f-]{36}$/);
-  assert.deepEqual(savedDrafts.map(draft => draft.fields), [{}]);
+  assert.deepEqual(savedDrafts.map(draft => draft.fields), [applicant]);
+  await handleContractCallback(env, { ...query, data: shownButtons[0].callback_data }, send);
+  const draft = contractStores.get('contract:11');
+  await handleContractCallback(env, { ...query, data: `contract:${draft.id}:tr24` }, send);
+  await handleContractCallback(env, { ...query, data: `contract:${draft.id}:applicant` }, send);
+  await handleContractMessage(env, { ...query.message, from: query.from, text: 'Тестов Иван Иванович\nг. Тестовый, ул. Примерная, д. 2' }, send);
+  assert.deepEqual(contractStores.get('contract:11').fields, { ...applicant, address: 'г. Тестовый, ул. Примерная, д. 2' });
   contractAllowed = false;
   offer = { sourceId: 31, media: { mimeType: 'image/png' } };
   await context.handleSbktsScan(env, query);
   assert.equal(requests, 2);
   assert.deepEqual(shownButtons.slice(1), [null]);
   assert.equal(savedDrafts.length, 1);
+});
+
+test('unreadable applicant fields remain blank in the contract draft', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ candidates: [{ finishReason: 'STOP',
+    content: { parts: [{ text: JSON.stringify({ ...sample, applicantFullName: null, applicantRegistrationAddress: null }) }] }
+  }] }));
+  const { vehicle, applicant } = await recognizeSbktsScan('mock', new Uint8Array([1]), 'image/png', undefined,
+    { includeApplicant: true });
+  assert.equal(vehicle.totalKw, 120);
+  assert.deepEqual(applicant, { full_name: null, address: null });
 });
 
 test('the scanned parallel hybrid uses both motors on the continuation page', () => {

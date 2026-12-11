@@ -3,7 +3,7 @@ import { recognizeSbktsScan, sbktsScanMedia, SbktsScanError } from './sbkts-scan
 import { catalogAiQuery, findCatalogWithAi } from './catalog-ai.js';
 import { hasContractAccess, setContractAccess } from './contract-access.js';
 import { canTestPassportOcr, closePassportOcrTest, handlePassportOcrCallback, handlePassportOcrMessage } from './passport-ocr-pilot.js';
-import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromSbkts } from './contract-flow.js';
+import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromApplicant, offerContractFromSbkts } from './contract-flow.js';
 import { canUseBlueInk, setBlueInkAccess } from './blue-ink-access.js';
 import { handleBlueInkCallback, handleBlueInkUpload } from './blue-ink.js';
 import { reportBotIncident, monitorBotOperation, pollBotMonitoring, listBotIncidents, incidentText } from './bot-monitoring.js';
@@ -3805,7 +3805,7 @@ async function offerSbktsScan(env, message, status = null) {
   keyboard.inline_keyboard.unshift([{ text: '🔎 Проверить скан', callback_data: 'scan:sbkts' }]);
   await telegram(env, 'editMessageText', {
     chat_id: userId, message_id: card.message_id,
-    text: 'Не удалось прочитать СБКТС обычным способом. Нажмите «Проверить скан», чтобы отправить файл в Gemini для распознавания.',
+    text: 'Не удалось прочитать СБКТС обычным способом. Нажмите «Проверить скан», чтобы отправить файл в Gemini для распознавания. При доступе к договорам из СБКТС также будут считаны ФИО и адрес заявителя.',
     reply_markup: keyboard
   });
   return true;
@@ -3828,13 +3828,14 @@ async function handleSbktsScan(env, query) {
   try {
     const task = createDocumentTask(26500);
     const bytes = await downloadTelegramDocument(env, offer.media, task);
+    const includeApplicant = await task.run('проверка доступа к договору', () => canFillContract(env, userId), 1000).catch(() => false);
     stage = 'распознавание скана СБКТС в Gemini';
-    const vehicle = await task.run(stage, signal =>
-      recognizeSbktsScan(env.GEMINI_API_KEY, bytes, offer.media.mimeType, signal));
+    const { vehicle, applicant } = await task.run(stage, signal =>
+      recognizeSbktsScan(env.GEMINI_API_KEY, bytes, offer.media.mimeType, signal, { includeApplicant }));
     stage = 'расчёт по данным скана';
     const util = calculateUtil(vehicle);
     const deadline = vehicle.issueDate ? addWorkingDays(vehicle.issueDate, 5) : null;
-    const contractButton = await offerContractFromSbkts(env, userId).catch(() => null);
+    const contractButton = await offerContractFromApplicant(env, userId, applicant).catch(() => null);
     await finishDocumentCalculation(env, message, card, { ...declarationState, contractButton }, vehicle, util, deadline);
   } catch (error) {
     const controlled = controlledDocumentError(error);
@@ -5510,7 +5511,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'sbkts-gemini-scan-v57' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'sbkts-gemini-scan-v58' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {

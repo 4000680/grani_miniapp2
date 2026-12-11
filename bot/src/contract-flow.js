@@ -146,16 +146,29 @@ async function review(send, env, chatId, draft, note = '') {
     ...keys.map(key => `${labels[key]}: ${draft.fields[key] || 'не заполнено'}`)
   ].filter(Boolean).join('\n'), [
     ...(complete ? [[button(draft, 'Подтвердить и получить Word', 'confirm')]] : []),
-    [button(draft, complete ? 'Изменить паспортные данные' : 'Ввести вручную', 'manual'), button(draft, 'Загрузить паспорт', 'photo')]
+    [button(draft, complete ? 'Изменить паспортные данные' : 'Ввести вручную', 'manual'), button(draft, 'Загрузить паспорт', 'photo')],
+    ...(draft.applicantFromScan ? [[button(draft, 'Изменить ФИО и адрес', 'applicant')]] : [])
   ], draft.preview);
 }
 
-export async function offerContractFromSbkts(env, userId, document = null) {
+export async function offerContractFromSbkts(env, userId, document) {
   if (!await canFillContract(env, userId)) return null;
+  return saveSbktsContractOffer(env, userId, extractContractApplicant(document));
+}
+
+export async function offerContractFromApplicant(env, userId, applicant) {
+  if (!applicant || !await canFillContract(env, userId)) return null;
+  const fields = {};
+  for (const key of ['full_name', 'address']) {
+    if (valid(key, applicant[key])) fields[key] = applicant[key];
+  }
+  return saveSbktsContractOffer(env, userId, fields, true);
+}
+
+async function saveSbktsContractOffer(env, userId, fields, applicantFromScan = false) {
   const id = crypto.randomUUID();
-  const fields = document ? extractContractApplicant(document) : {};
   const context = env.APPLICATIONS.getByName(`contract-sbkts:${userId}:${id}`);
-  await context.saveContractDraft({ id, fields });
+  await context.saveContractDraft({ id, fields, applicantFromScan });
   return { text: '📝 Заполнить договор', callback_data: `contract:sbkts:${id}` };
 }
 
@@ -174,7 +187,10 @@ export async function handleContractCallback(env, query, send) {
       return true;
     }
     const previous = await store.getContractDraft();
-    const initial = { id: crypto.randomUUID().slice(0, 12), stage: source ? 'template' : 'choose-template', fields: source?.fields || {} };
+    const initial = {
+      id: crypto.randomUUID().slice(0, 12), stage: source ? 'template' : 'choose-template',
+      fields: source?.fields || {}, applicantFromScan: source?.applicantFromScan === true
+    };
     const draft = await show(send, env, userId, initial, 'Какой договор заполнить?', [
       [button(initial, 'TR-24', 'tr24'), button(initial, 'ЛОГ', 'log')]
     ], previous?.preview);
@@ -203,8 +219,9 @@ export async function handleContractCallback(env, query, send) {
       'Отправьте СБКТС в формате PDF для заполнения договора.', [], draft.preview);
   } else if ((draft.stage === 'template' && ['tr24', 'log'].includes(action)) || (draft.template && action === 'photo' && ['review', 'manual', 'field', 'edit'].includes(draft.stage))) {
     draft = await promptPassport(send, env, userId, { ...draft, template: action === 'photo' ? draft.template : action });
-  } else if (draft.template && ['manual', 'edit'].includes(action) && ['photo', 'review', 'manual', 'field', 'edit'].includes(draft.stage)) {
-    const fields = manualFields(draft);
+  } else if (draft.template && (['manual', 'edit'].includes(action) || (action === 'applicant' && draft.applicantFromScan))
+      && ['photo', 'review', 'manual', 'field', 'edit'].includes(draft.stage)) {
+    const fields = action === 'applicant' ? ['full_name', 'address'] : manualFields(draft);
     draft = await show(send, env, userId, { ...draft, stage: 'manual', manualFields: fields },
       ['Отправьте одним сообщением, по одной строке на пункт:', ...fields.map(key => manualLabels[key])].join('\n'),
       [[button(draft, 'Загрузить паспорт', 'photo')]], draft.preview);
