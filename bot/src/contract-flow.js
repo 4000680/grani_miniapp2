@@ -150,10 +150,10 @@ async function review(send, env, chatId, draft, note = '') {
   ], draft.preview);
 }
 
-export async function offerContractFromSbkts(env, userId, document) {
+export async function offerContractFromSbkts(env, userId, document = null) {
   if (!await canFillContract(env, userId)) return null;
   const id = crypto.randomUUID();
-  const fields = extractContractApplicant(document);
+  const fields = document ? extractContractApplicant(document) : {};
   const context = env.APPLICATIONS.getByName(`contract-sbkts:${userId}:${id}`);
   await context.saveContractDraft({ id, fields });
   return { text: '📝 Заполнить договор', callback_data: `contract:sbkts:${id}` };

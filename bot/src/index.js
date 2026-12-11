@@ -3834,7 +3834,8 @@ async function handleSbktsScan(env, query) {
     stage = 'расчёт по данным скана';
     const util = calculateUtil(vehicle);
     const deadline = vehicle.issueDate ? addWorkingDays(vehicle.issueDate, 5) : null;
-    await finishDocumentCalculation(env, message, card, declarationState, vehicle, util, deadline);
+    const contractButton = await offerContractFromSbkts(env, userId).catch(() => null);
+    await finishDocumentCalculation(env, message, card, { ...declarationState, contractButton }, vehicle, util, deadline);
   } catch (error) {
     const controlled = controlledDocumentError(error);
     if (await resolveDocumentClarification(env, message, card, declarationState, controlled)) return;
@@ -5509,7 +5510,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'sbkts-gemini-scan-v56' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'sbkts-gemini-scan-v57' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {

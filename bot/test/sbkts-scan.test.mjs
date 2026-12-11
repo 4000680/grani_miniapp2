@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { sbktsScanMedia, recognizeSbktsScan, vehicleFromSbktsScan } from '../src/sbkts-scan.js';
+import { offerContractFromSbkts } from '../src/contract-flow.js';
 import { calculateUtil } from '../src/document-processing.js';
 
 const sample = { isSbkts: true, category: 'M1', year: 2025, brand: 'TEST', model: 'CAR',
@@ -26,11 +27,23 @@ test('an OCR result is validated and calculated by the normal calculator', async
   assert.equal(sbktsScanMedia({ document: { file_id: 'archive', mime_type: 'application/zip' } }), null);
 });
 
-test('one click consumes the offer and revoking access blocks OCR', async () => {
+test('a scan offers the contract only with access and consumes each scan offer once', async () => {
   let allowed = false;
   let offer = { sourceId: 31, media: { mimeType: 'image/png' } };
   let requests = 0;
-  let calculations = 0;
+  const shownButtons = [];
+  const savedDrafts = [];
+  let contractAllowed = true;
+  const env = {
+    GEMINI_API_KEY: 'mock',
+    CONTRACT_SERVICE_URL: 'https://example.test',
+    CONTRACT_SERVICE_TOKEN: 'synthetic',
+    APPLICATIONS: { getByName: () => ({ saveContractDraft: async draft => savedDrafts.push(draft) }) },
+    ANALYTICS_DB: { prepare: () => ({
+      run: async () => {},
+      bind: () => ({ first: async () => ({ enabled: Number(contractAllowed) }) })
+    }) }
+  };
   const context = vm.createContext({
     canUseSbktsScan: async () => allowed,
     applicationsStub: () => ({ async claimSbktsScanOffer() { const previous = offer; offer = null; return previous; } }),
@@ -40,18 +53,29 @@ test('one click consumes the offer and revoking access blocks OCR', async () => 
     downloadTelegramDocument: async () => new Uint8Array([1]),
     recognizeSbktsScan: async () => { requests++; return { issueDate: null }; },
     calculateUtil: () => ['result'],
-    finishDocumentCalculation: async (_env, message) => { assert.equal(message.message_id, 31); calculations++; }
+    offerContractFromSbkts,
+    finishDocumentCalculation: async (_env, message, _status, state) => {
+      assert.equal(message.message_id, 31);
+      shownButtons.push(state?.contractButton);
+    }
   });
   const source = await readFile(new URL('../src/index.js', import.meta.url), 'utf8');
   const start = source.indexOf('async function handleSbktsScan(');
   vm.runInContext(source.slice(start, source.indexOf('\n}', start) + 2), context);
   const query = { from: { id: 11 }, message: { message_id: 40, chat: { id: 11, type: 'private' } } };
-  await context.handleSbktsScan({ GEMINI_API_KEY: 'mock' }, query);
+  await context.handleSbktsScan(env, query);
   assert.equal(requests, 0);
   allowed = true;
-  await Promise.all([1, 2].map(() => context.handleSbktsScan({ GEMINI_API_KEY: 'mock' }, query)));
+  await Promise.all([1, 2].map(() => context.handleSbktsScan(env, query)));
   assert.equal(requests, 1);
-  assert.equal(calculations, 1);
+  assert.match(shownButtons[0]?.callback_data || '', /^contract:sbkts:[0-9a-f-]{36}$/);
+  assert.deepEqual(savedDrafts.map(draft => draft.fields), [{}]);
+  contractAllowed = false;
+  offer = { sourceId: 31, media: { mimeType: 'image/png' } };
+  await context.handleSbktsScan(env, query);
+  assert.equal(requests, 2);
+  assert.deepEqual(shownButtons.slice(1), [null]);
+  assert.equal(savedDrafts.length, 1);
 });
 
 test('the scanned parallel hybrid uses both motors on the continuation page', () => {
