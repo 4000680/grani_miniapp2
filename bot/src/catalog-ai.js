@@ -11,7 +11,7 @@ export async function findCatalogWithAi(key, catalog, parsed) {
   if (!query) return [];
   const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent', {
     method: 'POST',
-    redirect: 'error',
+    redirect: 'manual',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
     signal: AbortSignal.timeout(10000),
     body: JSON.stringify({

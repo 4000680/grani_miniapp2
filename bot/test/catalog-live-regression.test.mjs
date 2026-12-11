@@ -134,6 +134,7 @@ test('selecting a brand within a glued model keeps the verified suffix', () => {
 test('catalog AI only offers file-backed modifications for the requested year', async t => {
   const { findCatalogWithAi } = await import('../src/catalog-ai.js');
   const request = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(options.redirect, 'manual');
     const prompt = JSON.parse(options.body).contents[0].parts[0].text;
     assert.equal(prompt, 'TUMCHI AIONV 2025');
     return Response.json({ candidates: [{
@@ -146,4 +147,17 @@ test('catalog AI only offers file-backed modifications for the requested year', 
   assert.deepEqual(result.map(item => [item.brand, item.model, item.year]), [['AION', 'AION V', 2025]]);
   assert.deepEqual(await findCatalogWithAi('test', catalog, parseCatalogQuery('LSVXEABD3TN309343')), []);
   assert.equal(request.mock.callCount(), 1);
+});
+
+test('catalog AI can find the market alternate without changing the requested year', async t => {
+  const { findCatalogWithAi } = await import('../src/catalog-ai.js');
+  const parsed = parseCatalogQuery('Geely Monjaro 2026');
+  assert.deepEqual(listCatalogModifications(catalog, parsed), []);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ candidates: [{
+    finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({
+      names: ['Geely Monjaro', 'Geely Xingyue L']
+    }) }] }
+  }] }));
+  const result = await findCatalogWithAi('test', catalog, parsed);
+  assert.deepEqual(result.map(item => [item.brand, item.model, item.year]), [['GEELY', 'XINGYUE L', 2026]]);
 });
