@@ -84,7 +84,7 @@ export async function recognizeSbktsScan(key, bytes, mimeType, signal) {
     electric30MinKw: { type: 'array', items: { type: 'string' }, maxItems: 8 }
   };
   const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent', {
-    method: 'POST', redirect: 'error', signal,
+    method: 'POST', redirect: 'manual', signal,
     headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: [

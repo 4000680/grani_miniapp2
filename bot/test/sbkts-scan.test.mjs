@@ -76,3 +76,13 @@ test('Gemini HTTP errors have safe diagnostic codes without response contents', 
   await assert.rejects(recognizeSbktsScan('mock', new Uint8Array([37,80,68,70]), 'application/pdf'),
     error => error.code === 'SCAN_HTTP_400' && !error.message.includes('private value'));
 });
+
+test('Gemini requests use the Workers redirect mode and reject redirect responses', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(options.redirect, 'manual');
+    return new Response(null, { status: 307, headers: { location: 'https://example.test/redirect' } });
+  });
+  await assert.rejects(recognizeSbktsScan('mock', new Uint8Array([37,80,68,70]), 'application/pdf'),
+    { code: 'SCAN_HTTP_ERROR' });
+  assert.equal(request.mock.callCount(), 1);
+});
