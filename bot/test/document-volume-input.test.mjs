@@ -30,7 +30,7 @@ function runtime(initial) {
     escapeHtml:s=>String(s).replaceAll('<','&lt;'), formatKw:n=>`${n} кВт`, formatPower:n=>`${n} кВт`,
   });
   vm.runInContext(['documentUploadKeyboard','documentVolumePrompt','parseDocumentEngineVolume'].map(n=>extract(n)).join('\n')+'\n'+
-    ['handleDocument','handleDocumentVolumeReply'].map(n=>extract(n,true)).join('\n'),context);
+    ['handleDocument','handleDocumentVolumeReply','resolveDocumentClarification'].map(n=>extract(n,true)).join('\n'),context);
   return {context,sent,completed,state:()=>state};
 }
 const message = text=>({from:{id:7},chat:{id:7,type:'private'},message_id:12,text});

@@ -233,6 +233,19 @@ export class ApplicationsStore extends DurableObject {
     await this.ctx.storage.delete('customs-state');
   }
 
+  async saveSbktsScanOffer(offer) {
+    await this.ctx.storage.put('sbkts-scan-offer', { ...offer, expires: Date.now() + 20 * 60 * 1000 });
+  }
+
+  async claimSbktsScanOffer(promptId) {
+    return this.ctx.storage.transaction(async tx => {
+      const offer = await tx.get('sbkts-scan-offer');
+      if (offer?.promptId !== promptId || offer.expires <= Date.now()) return null;
+      await tx.delete('sbkts-scan-offer');
+      return offer;
+    });
+  }
+
   async claimCatalogAiCard(messageId) {
     return this.ctx.storage.transaction(async tx => {
       const now = Date.now();

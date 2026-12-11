@@ -79,7 +79,7 @@ test('upload uses actual sender permission; group calculation never enables sign
   finishDocumentCalculation:async(...args)=>completed.push(args),
   isGroupChat:chat=>chat?.type==='group',isPdfDocument:()=>true,
   formatDocumentResult:()=>'',sendDocumentIdentity:async()=>{}});
- vm.runInContext([extract('handleDocument'), extract('downloadGroupPdf'), extract('handleGroupCalculation')].join('\n'),context);
+ vm.runInContext([extract('handleDocument'), extract('downloadTelegramDocument'), extract('handleGroupCalculation')].join('\n'),context);
  const message={document:{mime_type:'application/pdf',file_id:'test'},from:{id:200},chat:{id:200,type:'private'}};
  await context.handleDocument(env,message);
  await setSignatureAccess(env,100,200,true);

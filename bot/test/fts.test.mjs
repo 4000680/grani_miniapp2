@@ -371,7 +371,8 @@ test('cargo clarification does not offer FTS early in declaration mode; regular 
   const env = fixture(t), identities = [];
   const source = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
   const i = source.indexOf('async function handleDocument(');
-  const code = source.slice(i, source.indexOf('\n}', i) + 2);
+  const j = source.indexOf('async function resolveDocumentClarification(');
+  const code = source.slice(j, source.indexOf('\n}', j) + 2) + '\n' + source.slice(i, source.indexOf('\n}', i) + 2);
   let mode = 'declaration';
   const context = vm.createContext({reportBotIncident:async()=>{}, createDocumentTask, console, Date, Uint8Array,
     getCustomsState: async () => ({ mode }),

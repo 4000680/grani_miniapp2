@@ -407,6 +407,9 @@ export async function processVehicleDocument(bytes, now = new Date(), { checkSig
     const vehicle = parseVehicleDocument(document);
     if (signatureCheck) vehicle.signatureCheck = signatureCheck;
     vehicle.textLayerRepaired = !!(document.reconstructedNumbers || vehicle.categoryGlyphRepaired);
+    if (vehicle.type === 'sbkts' && (!vehicle.category || !vehicle.year || (isCargoCategory(vehicle.category) && !vehicle.maxMass))) {
+      throw new DocumentProcessingError('SBKTS_FIELDS_NOT_READABLE', 'Не удалось прочитать категорию, год выпуска или массу из СБКТС');
+    }
     const util = calculateUtil(vehicle, now);
     const deadline = vehicle.issueDate ? addWorkingDays(vehicle.issueDate, 5) : null;
     return { document, vehicle, util, deadline };

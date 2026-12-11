@@ -175,7 +175,7 @@ test('a failed group calculation removes its working message without posting an 
     isGroupChat: () => true,
     isPdfDocument: () => true,
     createDocumentTask: () => ({}),
-    downloadGroupPdf: async () => { throw new Error('PDF is unreadable'); },
+    downloadTelegramDocument: async () => { throw new Error('PDF is unreadable'); },
     controlledDocumentError: () => ({ code: 'DOCUMENT_TYPE_NOT_DETECTED' }),
     reportBotIncident: async () => {},
     console: { error() {} },

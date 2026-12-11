@@ -20,7 +20,9 @@ test('one expired task cannot start more work, and completed stages preserve ret
 });
 const source=readFileSync(new URL('../src/index.js',import.meta.url),'utf8');
 const start=source.indexOf('async function handleDocument(');
-const handler=source.slice(start,source.indexOf('\n}',start)+2);
+const clarificationStart=source.indexOf('async function resolveDocumentClarification(');
+const handler=source.slice(clarificationStart,source.indexOf('\n}',clarificationStart)+2)+'\n'+
+ source.slice(start,source.indexOf('\n}',start)+2);
 function runtime(stage) {
  const sent=[],done=[];
  const context=vm.createContext({reportBotIncident:async()=>{},Date,Uint8Array,console:{error(){}},

@@ -1,3 +1,5 @@
+import { canUseSbktsScan, setSbktsScanAccess } from './sbkts-scan-access.js';
+import { recognizeSbktsScan, sbktsScanMedia } from './sbkts-scan.js';
 import { catalogAiQuery, findCatalogWithAi } from './catalog-ai.js';
 import { hasContractAccess, setContractAccess } from './contract-access.js';
 import { canTestPassportOcr, closePassportOcrTest, handlePassportOcrCallback, handlePassportOcrMessage } from './passport-ocr-pilot.js';
@@ -703,6 +705,13 @@ function cargoTypePrompt(vehicle, candidates, declarationMode = false) {
   };
 }
 
+function sbktsScanNotice() {
+  return [
+    '⚠️ Данные распознаны по скану. Сверьте их с оригиналом перед оплатой.',
+    'ЭП: для проверки нужен исходный подписанный электронный PDF.'
+  ];
+}
+
 function formatDocumentResult(vehicle, util, deadline = null, target = todayUtc(), calculationYear = todayUtc().getUTCFullYear()) {
   const title = vehicle.type === 'sbkts' ? 'СБКТС распознан' : 'Выписка ЭПТС распознана';
   const isCargo = ['N1', 'N1G', 'N2', 'N3'].includes(vehicle.category);
@@ -714,7 +723,8 @@ function formatDocumentResult(vehicle, util, deadline = null, target = todayUtc(
     `<b>Категория:</b> ${escapeHtml(vehicle.category)}`,
     `<b>Год ставок:</b> ${calculationYear}`,
   ];
-  if (vehicle.signatureCheck) lines.push('', signatureStatusText(vehicle.signatureCheck));
+  if (vehicle.scanRecognized) lines.push(...sbktsScanNotice());
+  else if (vehicle.signatureCheck) lines.push('', signatureStatusText(vehicle.signatureCheck));
   if (vehicle.textLayerRepaired) lines.push('⚠️ Обнаружены особенности текстового слоя. Данные восстановлены — требуется сверка с оригиналом.');
   if (!isCargo && vehicle.hybridType && vehicle.hybridType !== 'combustion') {
     lines.push(`<b>Тип гибрида:</b> ${escapeHtml(hybridTypeLabel(vehicle.hybridType))}`);
@@ -3747,10 +3757,97 @@ async function finishDocumentCalculation(env, message, status, declarationState,
   await saveUtilYearContext(env, userId, vehicle, deadline);
 }
 
+async function resolveDocumentClarification(env, message, status, declarationState, controlled) {
+  const userId = message.from?.id || message.chat.id;
+  if (controlled.code === 'ENGINE_VOLUME_NOT_DETECTED' && controlled.details?.vehicle?.type === 'sbkts') {
+    await setCustomsState(env, userId, {
+      ...(declarationState?.mode === 'declaration' ? declarationState : { mode: 'util' }),
+      stage: 'document-volume', vehicle: controlled.details.vehicle,
+      sourceMessageId: message.message_id
+    });
+    await telegram(env, 'editMessageText', {
+      chat_id: message.chat.id, message_id: status.message_id,
+      text: documentVolumePrompt(controlled.details.vehicle), parse_mode: 'HTML',
+      reply_markup: documentUploadKeyboard()
+    });
+    return true;
+  }
+  if (controlled.code === 'CARGO_TYPE_REQUIRED' && controlled.details?.vehicle && controlled.details?.candidates?.length) {
+    const vehicle = controlled.details.vehicle;
+    const mode = declarationState?.mode === 'declaration' ? 'declaration' : 'util';
+    await setCustomsState(env, userId, {
+      ...(mode === 'declaration' ? declarationState : {}), mode, stage: 'cargo-type', vehicle,
+      cargoCandidates: controlled.details.candidates
+    });
+    const prompt = cargoTypePrompt(vehicle, controlled.details.candidates, mode === 'declaration');
+    await telegram(env, 'editMessageText', {
+      chat_id: message.chat.id,
+      message_id: status.message_id,
+      text: prompt.text,
+      parse_mode: 'HTML',
+      reply_markup: prompt.reply_markup
+    });
+    if (mode !== 'declaration') await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id).catch(() => null);
+    return true;
+  }
+  return false;
+}
+
+async function offerSbktsScan(env, message, status = null) {
+  const userId = message.from?.id;
+  if (!env.GEMINI_API_KEY || message.chat?.type !== 'private' || userId !== message.chat.id) return false;
+  const store = applicationsStub(env, userId);
+  const media = sbktsScanMedia(message);
+  if (!store || !media || !await canUseSbktsScan(env, userId)) return false;
+  const card = status || await telegram(env, 'sendMessage', { chat_id: userId, text: '📄 Получен скан.' });
+  await store.saveSbktsScanOffer({ media, promptId: card.message_id, sourceId: message.message_id });
+  const keyboard = documentErrorKeyboard();
+  keyboard.inline_keyboard.unshift([{ text: '🔎 Проверить скан', callback_data: 'scan:sbkts' }]);
+  await telegram(env, 'editMessageText', {
+    chat_id: userId, message_id: card.message_id,
+    text: 'Не удалось прочитать СБКТС обычным способом. Нажмите «Проверить скан», чтобы отправить файл в Gemini для распознавания.',
+    reply_markup: keyboard
+  });
+  return true;
+}
+
+async function handleSbktsScan(env, query) {
+  const card = query.message;
+  const userId = query.from?.id;
+  if (!env.GEMINI_API_KEY || card?.chat?.type !== 'private' || card.chat.id !== userId ||
+      !await canUseSbktsScan(env, userId)) return;
+  const offer = await applicationsStub(env, userId)?.claimSbktsScanOffer(card.message_id);
+  if (!offer) return;
+  const message = { chat: card.chat, from: query.from, message_id: offer.sourceId };
+  await telegram(env, 'editMessageText', {
+    chat_id: userId, message_id: card.message_id, text: '🔎 Распознаю СБКТС по скану…',
+    reply_markup: { inline_keyboard: [] }
+  });
+  const declarationState = await getCustomsState(env, userId);
+  try {
+    const task = createDocumentTask(24000);
+    const bytes = await downloadTelegramDocument(env, offer.media, task);
+    const vehicle = await task.run('распознавание скана СБКТС в Gemini', signal =>
+      recognizeSbktsScan(env.GEMINI_API_KEY, bytes, offer.media.mimeType, signal));
+    const util = calculateUtil(vehicle);
+    const deadline = vehicle.issueDate ? addWorkingDays(vehicle.issueDate, 5) : null;
+    await finishDocumentCalculation(env, message, card, declarationState, vehicle, util, deadline);
+  } catch (error) {
+    const controlled = controlledDocumentError(error);
+    if (await resolveDocumentClarification(env, message, card, declarationState, controlled)) return;
+    await telegram(env, 'editMessageText', {
+      chat_id: userId, message_id: card.message_id,
+      text: 'По скану не удалось надёжно распознать данные для расчёта. Загрузите более чёткий скан всех страниц СБКТС.',
+      reply_markup: documentErrorKeyboard()
+    });
+  }
+}
+
 async function handleDocument(env, message) {
   const document = message.document;
   const isPdf = document.mime_type === 'application/pdf' || /\.pdf$/i.test(document.file_name || '');
   if (!isPdf) {
+    if (env.GEMINI_API_KEY && await offerSbktsScan(env, message)) return;
     const userId = message.from?.id || message.chat.id;
     await cleanupTemporaryMessages(env, userId, message.chat.id);
     const sent = await telegram(env, 'sendMessage', {
@@ -3794,37 +3891,9 @@ async function handleDocument(env, message) {
     await finishDocumentCalculation(env, message, status, { ...declarationState, contractButton }, vehicle, util, deadline);
   } catch (error) {
     const controlled = controlledDocumentError(error);
-    if (controlled.code === 'ENGINE_VOLUME_NOT_DETECTED' && controlled.details?.vehicle?.type === 'sbkts') {
-      await setCustomsState(env, userId, {
-        ...(declarationState?.mode === 'declaration' ? declarationState : { mode: 'util' }),
-        stage: 'document-volume', vehicle: controlled.details.vehicle,
-        sourceMessageId: message.message_id
-      });
-      await telegram(env, 'editMessageText', {
-        chat_id: message.chat.id, message_id: status.message_id,
-        text: documentVolumePrompt(controlled.details.vehicle), parse_mode: 'HTML',
-        reply_markup: documentUploadKeyboard()
-      });
-      return;
-    }
-    if (controlled.code === 'CARGO_TYPE_REQUIRED' && controlled.details?.vehicle && controlled.details?.candidates?.length) {
-      const vehicle = controlled.details.vehicle;
-      const mode = declarationState?.mode === 'declaration' ? 'declaration' : 'util';
-      await setCustomsState(env, userId, {
-        ...(mode === 'declaration' ? declarationState : {}), mode, stage: 'cargo-type', vehicle,
-        cargoCandidates: controlled.details.candidates
-      });
-      const prompt = cargoTypePrompt(vehicle, controlled.details.candidates, mode === 'declaration');
-      await telegram(env, 'editMessageText', {
-        chat_id: message.chat.id,
-        message_id: status.message_id,
-        text: prompt.text,
-        parse_mode: 'HTML',
-        reply_markup: prompt.reply_markup
-      });
-      if (mode !== 'declaration') await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id).catch(() => null);
-      return;
-    }
+    if (await resolveDocumentClarification(env, message, status, declarationState, controlled)) return;
+    if (env.GEMINI_API_KEY && ['PDF_NO_TEXT', 'DOCUMENT_TYPE_NOT_DETECTED', 'SBKTS_FIELDS_NOT_READABLE'].includes(controlled.code) &&
+        await offerSbktsScan(env, message, status)) return;
     await reportBotIncident(env, { section: 'document', userId, code: error.code === 'DOCUMENT_TIMEOUT' ? 'DOCUMENT_TIMEOUT' : 'DOCUMENT_ERROR', stage: error.documentStage });
     console.error('document_processing_error', JSON.stringify({
       documentType: 'sbkts-or-epts',
@@ -3850,7 +3919,7 @@ function isPdfDocument(document) {
   return document && (document.mime_type === 'application/pdf' || /\.pdf$/i.test(document.file_name || ''));
 }
 
-async function downloadGroupPdf(env, document, task) {
+async function downloadTelegramDocument(env, document, task) {
   const file = await task.run('получение файла из Telegram', signal =>
     telegram(env, 'getFile', { file_id: document.file_id }, { signal }), 6000);
   return task.run('скачивание PDF из Telegram', async signal => {
@@ -3866,7 +3935,7 @@ async function offerGroupCalculation(env, message) {
   let type;
   try {
     const task = createDocumentTask();
-    const bytes = await downloadGroupPdf(env, document, task);
+    const bytes = await downloadTelegramDocument(env, document, task);
     const pdf = await task.run('определение типа PDF', () => readPdf(bytes));
     type = vehicleDocumentType(pdf);
   } catch {
@@ -3911,7 +3980,7 @@ async function handleGroupCalculation(env, query) {
     const document = sourceMessage.document;
     if (document.file_size > 20 * 1024 * 1024) throw new Error('Файл больше 20 МБ');
     const task = createDocumentTask();
-    const bytes = await downloadGroupPdf(env, document, task);
+    const bytes = await downloadTelegramDocument(env, document, task);
     const { vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes));
     if (env.ANALYTICS_DB) {
       try { await createDocumentTask(1000).run('запись статистики документа', () => recordDocumentType(env.ANALYTICS_DB, query.from?.id, vehicle.type === 'sbkts' ? 'sbkts' : 'epts')); }
@@ -4387,6 +4456,7 @@ function declarationResultText(state, payment) {
     `✅ <b>Расчёт утильсбора по декларации · ставки ${payment.calculationYear} года</b>`,
     '',
     ...declarationVehicleLines(state.vehicle),
+    ...(state.vehicle.scanRecognized ? sbktsScanNotice() : []),
     `<b>${state.ftsNameSource === 'document' ? 'Наименование подтверждено пользователем' : 'Наименование ФТС'}:</b> ${escapeHtml(state.ftsName)}`,
     `<b>Стоимость по перечню:</b> ${formatMoney(payment.price, true)}`,
     ...(state.priceName ? [`<b>Выбранное наименование в перечне:</b> ${escapeHtml(state.priceName)}`] : []),
@@ -4927,6 +4997,7 @@ async function showAnalyticsUser(env, message, userId) {
     return;
   }
   const signatureEnabled = await canCheckSignature(env, user.user_id);
+  const scanEnabled = env.GEMINI_API_KEY && await canUseSbktsScan(env, user.user_id);
   const ftsEnabled = await canCheckFts(env, user.user_id);
   const blueInkEnabled = await canUseBlueInk(env, user.user_id);
   const contractEnabled = env.CONTRACT_SERVICE_TOKEN ? await hasContractAccess(env, user.user_id) : false;
@@ -4938,6 +5009,8 @@ async function showAnalyticsUser(env, message, userId) {
     chat_id: message.chat.id, message_id: message.message_id, text: `${text}\nПроверка ФТС: <b>${ftsEnabled ? 'включена' : 'выключена'}</b>\nСиняя надпись: <b>${blueInkEnabled ? 'включена' : 'выключена'}</b>`, parse_mode: 'HTML',
     reply_markup: { inline_keyboard: [
       [{ text: signatureEnabled ? '🔐 Отключить проверку подписи' : '🔓 Включить проверку подписи', callback_data: `analytics:signature:${user.user_id}:${signatureEnabled ? 'off' : 'on'}` }],
+      ...(env.GEMINI_API_KEY ? [[{ text: scanEnabled ? 'Отключить Gemini для сканов СБКТС' : 'Включить Gemini для сканов СБКТС',
+        callback_data: `analytics:sbkts-scan:${user.user_id}:${scanEnabled ? 'off' : 'on'}` }]] : []),
       [{ text: ftsEnabled ? '🔐 Отключить проверку ФТС' : '🔓 Включить проверку ФТС', callback_data: `analytics:fts:${user.user_id}:${ftsEnabled ? 'off' : 'on'}` }],
       [{ text: blueInkEnabled ? '🔐 Отключить синюю надпись' : '🔓 Включить синюю надпись', callback_data: `analytics:blueink:${user.user_id}:${blueInkEnabled ? 'off' : 'on'}` }],
       [{ text: contractEnabled ? '🔐 Отключить договоры' : '🔓 Включить договоры', callback_data: `analytics:contracts:${user.user_id}:${contractEnabled ? 'off' : 'on'}` }],
@@ -5077,6 +5150,13 @@ async function handleAnalyticsCallback(env, query) {
       await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: 'Не удалось сохранить доступ. Попробуйте ещё раз.' });
       return true;
     }
+    await showAnalyticsUser(env, message, userId);
+  } else if (data.startsWith('analytics:sbkts-scan:')) {
+    const match = data.match(/^analytics:sbkts-scan:([1-9]\d{0,15}):(on|off)$/);
+    if (!match || !env.GEMINI_API_KEY) return true;
+    const [, userId, action] = match;
+    if (!await getAnalyticsUser(env.ANALYTICS_DB, userId)) return true;
+    await setSbktsScanAccess(env, query.from.id, userId, action === 'on');
     await showAnalyticsUser(env, message, userId);
   } else if (data.startsWith('analytics:user:')) {
     await showAnalyticsUser(env, message, data.split(':')[2]);
@@ -5267,6 +5347,7 @@ async function handleUpdate(env, update) {
   if (update.message?.chat?.type === 'private'
     && (update.message.photo || update.message.document)
     && await handleBlueInkUpload(env, update.message, applicationsStub(env, update.message.from?.id), telegram)) return;
+  if (update.message?.photo && env.GEMINI_API_KEY && await offerSbktsScan(env, update.message)) return;
   if (update.message?.document) {
     await handleDocument(env, update.message);
     return;
@@ -5315,6 +5396,7 @@ async function handleUpdate(env, update) {
     return;
   }
   await telegram(env, 'answerCallbackQuery', { callback_query_id: query.id });
+  if (query.data === 'scan:sbkts') return handleSbktsScan(env, query);
   if (await handlePassportOcrCallback(env, query, telegram)) return;
   if (await handleContractCallback(env, query, telegram)) return;
   if (!query.message) return;
@@ -5411,7 +5493,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'group-pdf-quiet-v53' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'sbkts-gemini-scan-v54' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {
