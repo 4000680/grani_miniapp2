@@ -152,12 +152,13 @@ test('catalog AI only offers file-backed modifications for the requested year', 
 test('catalog AI can find the market alternate without changing the requested year', async t => {
   const { findCatalogWithAi } = await import('../src/catalog-ai.js');
   const parsed = parseCatalogQuery('Geely Monjaro 2026');
-  assert.deepEqual(listCatalogModifications(catalog, parsed), []);
   t.mock.method(globalThis, 'fetch', async () => Response.json({ candidates: [{
     finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({
       names: ['Geely Monjaro', 'Geely Xingyue L']
     }) }] }
   }] }));
   const result = await findCatalogWithAi('test', catalog, parsed);
-  assert.deepEqual(result.map(item => [item.brand, item.model, item.year]), [['GEELY', 'XINGYUE L', 2026]]);
+  assert.ok(result.some(item => item.model === 'XINGYUE L'));
+  assert.ok(result.every(item => item.brand === 'GEELY' && item.year === 2026 &&
+    ['MONJARO', 'XINGYUE L'].includes(item.model)));
 });

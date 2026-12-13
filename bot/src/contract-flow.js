@@ -1,4 +1,5 @@
 import { extractContractApplicant, readPdf } from './document-processing.js';
+import { contractScanAttachment, scanContractToWord } from './contract-scan.js';
 import { hasContractAccess } from './contract-access.js';
 import { maxPassportBytes, recognizeContractPassport } from './contract-passport-gemini.js';
 
@@ -189,6 +190,49 @@ async function saveSbktsContractOffer(env, userId, fields, applicantFromScan = f
   return { text: '📝 Заполнить договор', callback_data: `contract:sbkts:${id}` };
 }
 
+const scanErrors = {
+  SIZE: 'Файл больше 8 МБ. Уменьшите размер и отправьте его снова.',
+  PAGES: 'В PDF должно быть от 1 до 8 страниц. Отправьте документ по частям.',
+  FORMAT: 'Не удалось прочитать файл. Пришлите фото в JPEG, PNG или WebP либо PDF без пароля.',
+  UNREADABLE: 'Не удалось распознать договор целиком. Пришлите более чёткий скан или разделите PDF на части.'
+};
+
+async function handleScanUpload(env, message, send, store, draft) {
+  const attachment = contractScanAttachment(message);
+  const chat_id = message.chat.id;
+  if (!attachment) {
+    await send(env, 'sendMessage', { chat_id, text: 'Пришлите фото договора или PDF.' });
+    return;
+  }
+  if (!await store.claimContractDraft(draft.id, 'scan', 'scan-reading')) return;
+  let stage = 'scan-reading';
+  try {
+    const { word, needsReview } = await scanContractToWord(env, attachment, send);
+    if (!await store.claimContractDraft(draft.id, stage, 'scan-sending')) return;
+    stage = 'scan-sending';
+    const body = new FormData();
+    body.set('chat_id', String(chat_id));
+    body.set('document', new Blob([word], {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    }), 'Распознанный договор.docx');
+    body.set('caption', needsReview ? 'Договор распознан. Сверьте текст с оригиналом, возможны неточности.' : 'Договор распознан.');
+    body.set('reply_markup', JSON.stringify({ inline_keyboard: [
+      [{ text: 'Сканировать ещё', callback_data: 'contract:scan' }],
+      [{ text: '← Договор', callback_data: 'contract:open' }, { text: 'Главное меню', callback_data: 'calc:result:menu' }]
+    ] }));
+    await send(env, 'sendDocument', body);
+  } catch (error) {
+    if (await store.claimContractDraft(draft.id, stage, 'scan')) {
+      const text = Object.hasOwn(scanErrors, error?.message) ? scanErrors[error.message]
+        : 'Не удалось подготовить Word. Попробуйте ещё раз.';
+      await send(env, 'sendMessage', { chat_id, text });
+    }
+    return;
+  }
+  const done = await store.clearContractDraft(draft.id);
+  if (done?.preview) await send(env, 'deleteMessage', { chat_id, message_id: done.preview }).catch(() => {});
+}
+
 export async function handleContractCallback(env, query, send) {
   if (!query.data?.startsWith('contract:')) return false;
   const userId = query.from?.id;
@@ -196,6 +240,16 @@ export async function handleContractCallback(env, query, send) {
   const store = flowStore(env, userId);
   const sbkts = query.data.match(/^contract:sbkts:([0-9a-f-]{36})$/);
   const fromEpts = query.data === 'contract:epts';
+  if (query.data === 'contract:scan') {
+    if (!env.GEMINI_API_KEY) return true;
+    const previous = await store.getContractDraft();
+    const draft = await show(send, env, userId, { id: crypto.randomUUID().slice(0, 12), stage: 'scan' },
+      'Отправьте одно фото договора или PDF до 8 МБ и 8 страниц. Файл передаётся Gemini для распознавания. Бот вернёт редактируемый Word.',
+      [[{ text: '← Договор', callback_data: 'contract:open' }, { text: 'Главное меню', callback_data: 'calc:result:menu' }]],
+      previous?.preview);
+    await store.saveContractDraft(draft);
+    return true;
+  }
   if (query.data === 'contract:open' || sbkts || fromEpts) {
     const source = sbkts
       ? await env.APPLICATIONS.getByName(`contract-sbkts:${userId}:${sbkts[1]}`).getContractDraft()
@@ -210,7 +264,9 @@ export async function handleContractCallback(env, query, send) {
       fields: source?.fields || {}, applicantFromScan: source?.applicantFromScan === true
     };
     const draft = await show(send, env, userId, initial, 'Какой договор заполнить?', [
-      [button(initial, 'TR-24', 'tr24'), button(initial, 'ЛОГ', 'log')]
+      [button(initial, 'TR-24', 'tr24'), button(initial, 'ЛОГ', 'log')],
+      ...(query.data === 'contract:open' && env.GEMINI_API_KEY
+        ? [[{ text: '📄 Скан ДКП', callback_data: 'contract:scan' }]] : [])
     ], previous?.preview);
     await store.saveContractDraft({ ...draft, messageIds: [draft.preview] });
     return true;
@@ -283,6 +339,11 @@ export async function handleContractMessage(env, message, send) {
   const store = flowStore(env, userId);
   let draft = await store.getContractDraft();
   if (!draft) return false;
+  if (draft.stage === 'scan') {
+    if (env.GEMINI_API_KEY) await handleScanUpload(env, message, send, store, draft);
+    return true;
+  }
+  if (['scan-reading', 'scan-sending'].includes(draft.stage)) return true;
   if (Number.isInteger(message.message_id) && !await store.trackContractMessage(draft.id, message.message_id)) return true;
   const tell = async text => {
     const sent = await send(env, 'sendMessage', { chat_id: userId, text });
