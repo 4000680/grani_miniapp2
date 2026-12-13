@@ -22,13 +22,14 @@ const page = [
 const jpeg = Uint8Array.of(255, 216, 255, 217);
 const message = { chat: { type: 'private', id: 123 }, from: { id: 123 }, message_id: 47 };
 
-function makeBot() {
+function makeBot(overrides = {}) {
   let draft;
   const calls = [];
   const env = {
     ADMIN_ID: '123', BOT_TOKEN: 'synthetic', GEMINI_API_KEY: 'synthetic',
     CONTRACT_SERVICE_TOKEN: 'synthetic', CONTRACT_SERVICE_URL: 'https://contracts.example',
     ANALYTICS_DB: { prepare: () => ({ run: async () => {}, bind: () => ({ first: async () => null }) }) },
+    ...overrides,
     APPLICATIONS: { getByName: () => ({
       getContractDraft: async () => structuredClone(draft),
       saveContractDraft: async value => { draft = value; },
@@ -152,4 +153,45 @@ test('overlapping geometry falls back to readable Word and requests review', asy
   assert.match(xml, /Договор купли-продажи/);
   assert.match(xml, /Отдельное условие/);
   assert.doesNotMatch(xml, /w:tblInd/);
+});
+
+test('contract scans prefer OpenAI without sending a second request to Gemini', async t => {
+  const bot = makeBot({ OPENAI_API_KEY: 'synthetic-openai' });
+  const request = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (new URL(url).hostname === 'api.telegram.org') return new Response(jpeg);
+    assert.equal(url, 'https://api.openai.com/v1/responses');
+    assert.equal(options.headers.authorization, 'Bearer synthetic-openai');
+    const body = JSON.parse(options.body);
+    assert.equal(body.store, false);
+    assert.match(body.input[0].content[1].image_url, /^data:image\/jpeg;base64,/);
+    return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant', content: [
+      { type: 'output_text', text: JSON.stringify({ readable: true, needsReview: true, styles, pages: [page] }) }
+    ] }] });
+  });
+  await bot.press('contract:scan');
+  await bot.upload({ photo: [{ file_id: 'photo' }] });
+  assert.equal(request.mock.callCount(), 2);
+  assert.ok(bot.calls.some(call => call.method === 'sendDocument'));
+});
+
+test('OpenAI-only contract scans accept a PDF without any Gemini key', async t => {
+  const bot = makeBot({ OPENAI_API_KEY: 'synthetic-openai', GEMINI_API_KEY: undefined });
+  const pdf = await PDFDocument.create();
+  pdf.addPage();
+  const bytes = await pdf.save();
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (new URL(url).hostname === 'api.telegram.org') return new Response(bytes);
+    assert.equal(url, 'https://api.openai.com/v1/responses');
+    const file = JSON.parse(options.body).input[0].content[1];
+    assert.equal(file.type, 'input_file');
+    assert.match(file.file_data, /^data:application\/pdf;base64,/);
+    return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant', content: [
+      { type: 'output_text', text: JSON.stringify({ readable: true, needsReview: true, styles, pages: [page] }) }
+    ] }] });
+  });
+  await bot.press('contract:open');
+  assert.ok(bot.calls.at(-1).body.reply_markup.inline_keyboard.flat().some(button => button.callback_data === 'contract:scan'));
+  await bot.press('contract:scan');
+  await bot.upload({ document: { file_id: 'pdf', file_name: 'test.pdf' } });
+  assert.ok(bot.calls.some(call => call.method === 'sendDocument'));
 });

@@ -244,7 +244,7 @@ export async function handleContractCallback(env, query, send) {
   const sbkts = query.data.match(/^contract:sbkts:([0-9a-f-]{36})$/);
   const fromEpts = query.data === 'contract:epts';
   if (query.data === 'contract:scan') {
-    if (!env.GEMINI_API_KEY) return true;
+    if (!env.OPENAI_API_KEY && !env.GEMINI_API_KEY) return true;
     const previous = await store.getContractDraft();
     const draft = await show(send, env, userId, { id: crypto.randomUUID().slice(0, 12), stage: 'scan' },
       'Загрузите документ, и я преобразую его в Word.',
@@ -268,7 +268,7 @@ export async function handleContractCallback(env, query, send) {
     };
     const draft = await show(send, env, userId, initial, 'Какой договор заполнить?', [
       [button(initial, 'TR-24', 'tr24'), button(initial, 'ЛОГ', 'log')],
-      ...(query.data === 'contract:open' && env.GEMINI_API_KEY
+      ...(query.data === 'contract:open' && (env.OPENAI_API_KEY || env.GEMINI_API_KEY)
         ? [[{ text: '📄 Скан ДКП', callback_data: 'contract:scan' }]] : [])
     ], previous?.preview);
     await store.saveContractDraft({ ...draft, messageIds: [draft.preview] });
@@ -343,7 +343,7 @@ export async function handleContractMessage(env, message, send) {
   let draft = await store.getContractDraft();
   if (!draft) return false;
   if (draft.stage === 'scan') {
-    if (env.GEMINI_API_KEY) await handleScanUpload(env, message, send, store, draft);
+    if (env.OPENAI_API_KEY || env.GEMINI_API_KEY) await handleScanUpload(env, message, send, store, draft);
     return true;
   }
   if (['scan-reading', 'scan-sending'].includes(draft.stage)) return true;
