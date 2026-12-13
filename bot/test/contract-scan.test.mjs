@@ -132,3 +132,34 @@ test('refuses unauthorized access and keeps the scan prompt available if recogni
   assert.equal(bot.draft().stage, 'scan');
   assert.ok(!bot.calls.some(call => call.method === 'sendDocument'));
 });
+
+test('keeps visually separate date words and signature columns in borderless tables', async t => {
+  const bot = makeBot();
+  const pdf = await PDFDocument.create();
+  pdf.addPage([612, 841]);
+  const date = {
+    ...block(''), runs: [], widths: [30, 30, 40], borders: false, spaceBeforeMm: 5,
+    rows: [[cell('первое'), cell('января'), cell('2020 года')]]
+  };
+  const signatures = {
+    ...block(''), runs: [], widths: [45, 10, 45], borders: false, spaceBeforeMm: 12,
+    rows: [[cell('________\nСторона А'), cell(''), cell('________\nСторона Б')]]
+  };
+  t.mock.method(globalThis, 'fetch', async url => new URL(url).hostname === 'api.telegram.org'
+    ? new Response(await pdf.save())
+    : Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({
+      readable: true, needsReview: false, styles, marginsMm: { top: 24, right: 15, bottom: 20, left: 30 },
+      pages: [[block('№ 1', 0, 'right'), date, block('Основной текст'), signatures]]
+    }) }] } }] }));
+  await bot.press('contract:scan');
+  await bot.upload({ document: { file_id: 'pdf', file_name: 'scan.pdf' } });
+  const result = bot.calls.find(call => call.method === 'sendDocument').body;
+  const archive = unzipSync(new Uint8Array(await result.get('document').arrayBuffer()));
+  const xml = strFromU8(archive['word/document.xml']);
+  assert.match(xml, /w:pgSz w:w="12240" w:h="16820"/);
+  assert.match(xml, /w:pgMar w:top="1361" w:right="850" w:bottom="1134" w:left="1701"/);
+  assert.equal((xml.match(/<w:tbl>/g) || []).length, 2);
+  assert.match(xml, /<w:top w:val="nil"/);
+  assert.match(xml, /Сторона А<\/w:t><\/w:r><\/w:p><\/w:tc>.*<w:tc>.*Сторона Б/);
+  assert.match(xml, /w:line="680" w:lineRule="exact"/);
+});
