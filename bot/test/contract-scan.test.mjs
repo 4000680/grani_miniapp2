@@ -107,14 +107,20 @@ test('accepts a multipage PDF with page breaks and a clean caption', async t => 
   const pdf = await PDFDocument.create();
   pdf.addPage();
   pdf.addPage();
-  const pages = [[page[0]], [block('Условия договора')]];
+  const box = { x: 120, y: 145, width: 760, height: 50 };
+  const pages = [[{ ...page[0], box }], [{ ...block('Условия договора'), box: { ...box, x: 105, y: 90 } }]];
   mockProviders(t, await pdf.save(), pages);
   await bot.press('contract:scan');
   await bot.upload({ document: { file_id: 'pdf', file_name: 'scan.pdf' } });
   const result = bot.calls.find(call => call.method === 'sendDocument').body;
   assert.equal(result.get('caption'), 'Договор распознан.');
   const archive = unzipSync(new Uint8Array(await result.get('document').arrayBuffer()));
-  assert.match(strFromU8(archive['word/document.xml']), /w:type="page"/);
+  const xml = strFromU8(archive['word/document.xml']);
+  assert.match(xml, /w:type="page"/);
+  assert.match(xml, /w:tblInd w:w="1429"/);
+  assert.match(xml, /w:line="2442" w:lineRule="exact"/);
+  assert.match(xml, /w:trHeight w:val="842" w:hRule="atLeast"/);
+  assert.match(xml, /w:pgMar w:top="0"/);
 });
 
 test('refuses unauthorized access and keeps the scan prompt available if recognition is incomplete', async t => {
@@ -131,4 +137,19 @@ test('refuses unauthorized access and keeps the scan prompt available if recogni
   assert.ok(bot.calls.some(call => /распознать договор целиком/.test(call.body.text || '')));
   assert.equal(bot.draft().stage, 'scan');
   assert.ok(!bot.calls.some(call => call.method === 'sendDocument'));
+});
+
+test('overlapping geometry falls back to readable Word and requests review', async t => {
+  const bot = makeBot();
+  const box = { x: 100, y: 200, width: 800, height: 130 };
+  mockProviders(t, jpeg, [[{ ...page[0], box }, { ...block('Отдельное условие'), box }]]);
+  await bot.press('contract:scan');
+  await bot.upload({ photo: [{ file_id: 'photo' }] });
+  const result = bot.calls.find(call => call.method === 'sendDocument').body;
+  assert.match(result.get('caption'), /Сверьте/);
+  const archive = unzipSync(new Uint8Array(await result.get('document').arrayBuffer()));
+  const xml = strFromU8(archive['word/document.xml']);
+  assert.match(xml, /Договор купли-продажи/);
+  assert.match(xml, /Отдельное условие/);
+  assert.doesNotMatch(xml, /w:tblInd/);
 });
