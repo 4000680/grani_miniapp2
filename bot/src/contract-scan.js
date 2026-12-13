@@ -3,6 +3,7 @@ import { strToU8, zipSync } from 'fflate';
 
 const maxBytes = 8 * 1024 * 1024;
 const maxPages = 8;
+const defaultOpenAIModel = 'gpt-6.1-terra';
 const formats = {
   'application/pdf': /\.pdf$/i,
   'image/jpeg': /\.jpe?g$/i,
@@ -89,6 +90,7 @@ async function openAIError(response) {
 }
 
 async function transcribeWithOpenAI(env, bytes, mimeType, instructions, signal) {
+  const model = env.OPENAI_CONTRACT_MODEL || defaultOpenAIModel;
   const data = `data:${mimeType};base64,${base64(bytes)}`;
   const document = mimeType === 'application/pdf'
     ? { type: 'input_file', filename: 'contract.pdf', file_data: data }
@@ -97,12 +99,12 @@ async function transcribeWithOpenAI(env, bytes, mimeType, instructions, signal) 
     method: 'POST', redirect: 'manual', signal,
     headers: { 'content-type': 'application/json', authorization: `Bearer ${env.OPENAI_API_KEY}` },
     body: JSON.stringify({
-      model: env.OPENAI_CONTRACT_MODEL || 'gpt-5-mini',
+      model,
       store: false,
       instructions,
       input: [{ role: 'user', content: [{ type: 'input_text', text: 'Преобразуй вложенный договор в структурированный текст.' }, document] }],
       text: { format: { type: 'json_schema', name: 'contract_layout', schema: layoutSchema, strict: false } },
-      reasoning: { effort: 'minimal' },
+      ...(model === defaultOpenAIModel ? { reasoning: { effort: 'none' } } : {}),
       max_output_tokens: 16_000
     })
   }).catch(error => {

@@ -162,6 +162,8 @@ test('contract scans prefer OpenAI without sending a second request to Gemini', 
     assert.equal(url, 'https://api.openai.com/v1/responses');
     assert.equal(options.headers.authorization, 'Bearer synthetic-openai');
     const body = JSON.parse(options.body);
+    assert.equal(body.model, 'gpt-6.1-terra');
+    assert.deepEqual(body.reasoning, { effort: 'none' });
     assert.equal(body.store, false);
     assert.match(body.input[0].content[1].image_url, /^data:image\/jpeg;base64,/);
     return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant', content: [
