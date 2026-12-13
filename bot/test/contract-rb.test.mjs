@@ -90,3 +90,57 @@ test('ДКП РБ is in the existing contract menu and supports a full manual dr
   assert.match(messages.at(-1).text, /55\u00a0000 BYN/);
   assert.ok(messages.at(-1).reply_markup.inline_keyboard.flat().some(button => button.callback_data.endsWith(':rb-confirm')));
 });
+
+test('OpenAI extracts only fields allowed for the selected document and preserves photos and PDF', async t => {
+  const { recognizeRbUpload } = await import('../src/contract-rb.js');
+  const { PDFDocument } = await import('pdf-lib');
+  const pdf = await PDFDocument.create();
+  pdf.addPage();
+  pdf.addPage();
+  const pdfBytes = await pdf.save();
+  const jpeg = Uint8Array.of(255, 216, 255, 217);
+  const documents = {
+    passport: ['buyer_name', 'buyer_passport', 'buyer_issuer', 'buyer_issue_date', 'buyer_address'],
+    sbkts: ['buyer_name', 'buyer_address', 'make_model', 'vehicle_year', 'vin'],
+    tpo: ['seller_name', 'seller_passport', 'seller_issuer', 'seller_issue_date', 'seller_address', 'make_model', 'vehicle_year', 'vin'],
+    sts: ['seller_name', 'seller_address', 'make_model', 'vehicle_year', 'vin']
+  };
+  let kind;
+  let providerCalls = 0;
+  let wrongType = false;
+  const env = { BOT_TOKEN: 'synthetic', OPENAI_API_KEY: 'synthetic', GEMINI_API_KEY: 'unused' };
+  const send = async () => ({ file_path: 'sample' });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (new URL(url).hostname === 'api.telegram.org') return new Response(kind === 'sbkts' ? pdfBytes : jpeg);
+    providerCalls++;
+    assert.equal(url, 'https://api.openai.com/v1/responses');
+    assert.equal(options.headers.authorization, 'Bearer synthetic');
+    const payload = JSON.parse(options.body);
+    assert.equal(payload.store, false);
+    assert.equal(payload.text.format.strict, true);
+    assert.deepEqual(payload.text.format.schema.required, ['matches_document', ...documents[kind]]);
+    const source = payload.input[0].content[1];
+    if (kind === 'sbkts') {
+      assert.equal(source.type, 'input_file');
+      assert.deepEqual(Buffer.from(source.file_data.split(',')[1], 'base64'), Buffer.from(pdfBytes));
+    } else {
+      assert.equal(source.type, 'input_image');
+      assert.equal(source.detail, 'high');
+    }
+    if (kind === 'tpo') assert.match(payload.instructions, /«Продавец».*«Плательщик»/);
+    const fields = Object.fromEntries(documents[kind].map(field => [field, field.endsWith('name') ? 'Тестов Иван' : null]));
+    return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant',
+      content: [{ type: 'output_text', text: JSON.stringify({ ...fields, matches_document: !wrongType, ignored: 'чужая роль' }) }] }] });
+  });
+  for (kind of Object.keys(documents)) {
+    const message = kind === 'sbkts' ? { document: { file_id: 'pdf', file_name: 'example.pdf' } }
+      : { photo: [{ file_id: 'jpg' }] };
+    assert.deepEqual(Object.keys(await recognizeRbUpload(env, send, message, kind)), documents[kind]);
+  }
+  kind = 'passport';
+  const photo = { photo: [{ file_id: 'jpg' }] };
+  wrongType = true;
+  await assert.rejects(recognizeRbUpload(env, send, photo, kind), /DOCUMENT_TYPE/);
+  await assert.rejects(recognizeRbUpload({ ...env, OPENAI_API_KEY: '' }, send, photo, kind), /OPENAI_CONFIG/);
+  assert.equal(providerCalls, 5);
+});

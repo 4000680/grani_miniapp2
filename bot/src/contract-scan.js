@@ -89,7 +89,11 @@ async function openAIError(response) {
   return new Error('OPENAI_UNAVAILABLE');
 }
 
-async function transcribeWithOpenAI(env, bytes, mimeType, instructions, signal) {
+export async function transcribeWithOpenAI(env, bytes, mimeType, instructions, signal, {
+  format = { name: 'contract_layout', schema: layoutSchema, strict: false },
+  maxOutputTokens = 16_000,
+  task = 'Преобразуй вложенный договор в структурированный текст.'
+} = {}) {
   const model = env.OPENAI_CONTRACT_MODEL || defaultOpenAIModel;
   const data = `data:${mimeType};base64,${base64(bytes)}`;
   const document = mimeType === 'application/pdf'
@@ -102,10 +106,10 @@ async function transcribeWithOpenAI(env, bytes, mimeType, instructions, signal) 
       model,
       store: false,
       instructions,
-      input: [{ role: 'user', content: [{ type: 'input_text', text: 'Преобразуй вложенный договор в структурированный текст.' }, document] }],
-      text: { format: { type: 'json_schema', name: 'contract_layout', schema: layoutSchema, strict: false } },
+      input: [{ role: 'user', content: [{ type: 'input_text', text: task }, document] }],
+      text: { format: { type: 'json_schema', ...format } },
       ...(model === defaultOpenAIModel ? { reasoning: { effort: 'none' } } : {}),
-      max_output_tokens: 16_000
+      max_output_tokens: maxOutputTokens
     })
   }).catch(error => {
     throw new Error(signal.aborted || error?.name === 'TimeoutError' ? 'OPENAI_TIMEOUT' : 'OPENAI_UNAVAILABLE');
@@ -289,6 +293,23 @@ async function downloadScan(env, attachment, send, signal) {
     if (error?.message === 'SIZE') throw error;
     throw new Error('DOWNLOAD');
   }
+}
+
+export async function readContractScanInput(env, message, send, signal) {
+  const attachment = contractScanAttachment(message);
+  if (!attachment) throw new Error('FORMAT');
+  checkSize(attachment.file_size);
+  const bytes = await downloadScan(env, attachment, send, AbortSignal.any([signal, AbortSignal.timeout(8_000)]));
+  checkSize(bytes.length);
+  const mimeType = mimeOf(bytes);
+  if (mimeType !== attachment.mimeType) throw new Error('FORMAT');
+  if (mimeType === 'application/pdf') {
+    let pdf;
+    try { pdf = await PDFDocument.load(bytes, { updateMetadata: false }); }
+    catch { throw new Error('FORMAT'); }
+    if (!pdf.getPageCount() || pdf.getPageCount() > maxPages) throw new Error('PAGES');
+  }
+  return { bytes, mimeType };
 }
 
 export async function scanContractToWord(env, attachment, send) {
