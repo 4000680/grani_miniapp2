@@ -2,6 +2,7 @@ import { extractContractApplicant, readPdf } from './document-processing.js';
 import { contractScanAttachment, scanContractToWord } from './contract-scan.js';
 import { hasContractAccess } from './contract-access.js';
 import { maxPassportBytes, recognizeContractPassport } from './contract-passport-gemini.js';
+import { extractRbSbkts, normalizeRbField, rbCallback, rbMessage, showRbHome } from './contract-rb.js';
 
 const labels = {
   full_name: 'ФИО',
@@ -171,7 +172,12 @@ export async function offerContractFromEpts(env, userId) {
 
 export async function offerContractFromSbkts(env, userId, document) {
   if (!await canFillContract(env, userId)) return null;
-  return saveSbktsContractOffer(env, userId, extractContractApplicant(document));
+  let rbVehicle;
+  try {
+    const fields = extractRbSbkts(document);
+    rbVehicle = { make_model: fields.make_model, vin: fields.vin, vehicle_year: fields.vehicle_year };
+  } catch { /* Vehicle data can be entered manually. */ }
+  return saveSbktsContractOffer(env, userId, extractContractApplicant(document), false, rbVehicle);
 }
 
 export async function offerContractFromApplicant(env, userId, applicant) {
@@ -183,10 +189,10 @@ export async function offerContractFromApplicant(env, userId, applicant) {
   return saveSbktsContractOffer(env, userId, fields, true);
 }
 
-async function saveSbktsContractOffer(env, userId, fields, applicantFromScan = false) {
+async function saveSbktsContractOffer(env, userId, fields, applicantFromScan = false, rbVehicle) {
   const id = crypto.randomUUID();
   const context = env.APPLICATIONS.getByName(`contract-sbkts:${userId}:${id}`);
-  await context.saveContractDraft({ id, fields, applicantFromScan });
+  await context.saveContractDraft({ id, fields, applicantFromScan, ...(rbVehicle ? { rbVehicle } : {}) });
   return { text: '📝 Заполнить договор', callback_data: `contract:sbkts:${id}` };
 }
 
@@ -264,10 +270,13 @@ export async function handleContractCallback(env, query, send) {
     const previous = await store.getContractDraft();
     const initial = {
       id: crypto.randomUUID().slice(0, 12), stage: source || fromEpts ? 'template' : 'choose-template', fromEpts,
-      fields: source?.fields || {}, applicantFromScan: source?.applicantFromScan === true
+      fields: source?.fields || {}, applicantFromScan: source?.applicantFromScan === true,
+      ...(source?.rbVehicle ? { rbVehicle: source.rbVehicle } : {})
     };
     const draft = await show(send, env, userId, initial, 'Какой договор заполнить?', [
       [button(initial, 'TR-24', 'tr24'), button(initial, 'ЛОГ', 'log')],
+      ...(env.ANALYTICS_DB && (query.data === 'contract:open' || sbkts)
+        ? [[button(initial, 'ДКП РБ', 'rb-open')]] : []),
       ...(query.data === 'contract:open' && (env.OPENAI_API_KEY || env.GEMINI_API_KEY)
         ? [[{ text: '📄 Скан ДКП', callback_data: 'contract:scan' }]] : [])
     ], previous?.preview);
@@ -285,6 +294,17 @@ export async function handleContractCallback(env, query, send) {
   if (action === 'cancel') {
     const cancelled = await store.clearContractDraft(draft.id);
     if (cancelled) await deleteContractMessages(send, env, userId, cancelled);
+    return true;
+  }
+  if (action === 'rb-open' && env.ANALYTICS_DB && ['choose-template', 'template'].includes(draft.stage) && !draft.fromEpts) {
+    const fields = { buyer_name: normalizeRbField('buyer_name', draft.fields.full_name),
+      buyer_address: normalizeRbField('buyer_address', draft.fields.address), ...draft.rbVehicle };
+    draft = await showRbHome(show, send, env, userId, { ...draft, fields });
+    await store.updateContractDraft(draft);
+    return true;
+  }
+  if (draft.stage.startsWith('rb-')) {
+    if (action.startsWith('rb-')) await rbCallback({ show, send, env, userId, draft, store, action, cleanup: deleteContractMessages });
     return true;
   }
   if (action === 'start' && draft.stage !== 'sbkts' && draft.stage !== 'reading-sbkts') {
@@ -354,6 +374,10 @@ export async function handleContractMessage(env, message, send) {
       await send(env, 'deleteMessage', { chat_id: userId, message_id: sent.message_id }).catch(() => {});
     }
   };
+  if (draft.stage.startsWith('rb-')) {
+    await rbMessage({ show, send, env, userId, draft, store, tell, message });
+    return true;
+  }
   if (draft.stage === 'sbkts' && message.document) {
     const fileInfo = message.document;
     if (fileInfo.mime_type !== 'application/pdf' && !/\.pdf$/i.test(fileInfo.file_name || '')) {
