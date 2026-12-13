@@ -1,18 +1,20 @@
+import { getWorkAccess } from './work-access.js';
+
 const maxBytes = 8 * 1024 * 1024;
 const prompt = 'Ответьте на это сообщение одним фото паспорта или PDF до 8 МБ. Для следующего снимка нажмите «Следующий тест».';
 const actions = { inline_keyboard: [
   [{ text: '🔎 Следующий тест', callback_data: 'passport-ocr:open' }],
-  [{ text: '‹ Назад', callback_data: 'menu' }, { text: '🏠 Главное меню', callback_data: 'menu' }]
+  [{ text: '‹ Назад', callback_data: 'menu:work' }, { text: '🏠 Главное меню', callback_data: 'menu' }]
 ] };
 
-export function canTestPassportOcr(env, userId) {
+export async function canTestPassportOcr(env, userId) {
+  if (!env.APPLICATIONS || !env.CONTRACT_SERVICE_URL || !env.CONTRACT_SERVICE_TOKEN) return false;
   const admin = String(env.ADMIN_ID || env.ADMIN_TELEGRAM_ID || '');
-  return Boolean(admin && String(userId) === admin && env.APPLICATIONS &&
-    env.CONTRACT_SERVICE_URL && env.CONTRACT_SERVICE_TOKEN);
+  return (await getWorkAccess(env, userId)) ?? Boolean(admin && String(userId) === admin);
 }
 
-function isPrivateAdmin(env, from, chat) {
-  return chat?.type === 'private' && String(chat.id) === String(from?.id) && canTestPassportOcr(env, from.id);
+function isPrivateOwner(from, chat) {
+  return chat?.type === 'private' && String(chat.id) === String(from?.id);
 }
 
 function storeFor(env, userId) {
@@ -21,7 +23,7 @@ function storeFor(env, userId) {
 
 export async function handlePassportOcrCallback(env, query, send) {
   if (query.data !== 'passport-ocr:open') return false;
-  if (!isPrivateAdmin(env, query.from, query.message?.chat)) return true;
+  if (!isPrivateOwner(query.from, query.message?.chat) || !await canTestPassportOcr(env, query.from.id)) return true;
   const chatId = query.from.id;
   const sent = await send(env, 'sendMessage', {
     chat_id: chatId, text: prompt, reply_markup: { force_reply: true, input_field_placeholder: 'Прикрепите снимок паспорта' }
@@ -31,15 +33,16 @@ export async function handlePassportOcrCallback(env, query, send) {
 }
 
 export async function closePassportOcrTest(env, userId) {
-  if (canTestPassportOcr(env, userId)) await storeFor(env, userId).clearContractDraft();
+  if (await canTestPassportOcr(env, userId)) await storeFor(env, userId).clearContractDraft();
 }
 
 export async function handlePassportOcrMessage(env, message, send) {
-  if (!isPrivateAdmin(env, message.from, message.chat)) return false;
+  if (!isPrivateOwner(message.from, message.chat)) return false;
   const parent = message.reply_to_message;
   if (parent?.text !== prompt || !parent.from?.is_bot ||
       String(parent.from.id) !== String(env.BOT_TOKEN || '').split(':')[0]) return false;
 
+  if (!await canTestPassportOcr(env, message.from.id)) return true;
   const chatId = message.chat.id;
   const store = storeFor(env, chatId);
   const id = String(parent.message_id);

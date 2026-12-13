@@ -298,7 +298,7 @@ export async function handleContractCallback(env, query, send) {
   if (!match) return true;
   let draft = await store.getContractDraft();
   if (!draft || draft.id !== match[1]) {
-    await send(env, 'sendMessage', { chat_id: userId, text: 'Откройте «Договор» в главном меню и загрузите СБКТС.' });
+    await send(env, 'sendMessage', { chat_id: userId, text: 'Откройте «Договор» в разделе «Работа» и загрузите СБКТС.' });
     return true;
   }
   const action = match[2];

@@ -1,10 +1,11 @@
+import { getWorkAccess, setWorkAccess } from './work-access.js';
 import { canUseSbktsScan, setSbktsScanAccess } from './sbkts-scan-access.js';
 import { recognizeSbktsScan, sbktsScanMedia, SbktsScanError } from './sbkts-scan.js';
 import { catalogAiQuery, findCatalogWithAi } from './catalog-ai.js';
-import { hasContractAccess, setContractAccess } from './contract-access.js';
+import { hasContractAccess } from './contract-access.js';
 import { canTestPassportOcr, closePassportOcrTest, handlePassportOcrCallback, handlePassportOcrMessage } from './passport-ocr-pilot.js';
 import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromApplicant, offerContractFromEpts, offerContractFromSbkts } from './contract-flow.js';
-import { canUseBlueInk, setBlueInkAccess } from './blue-ink-access.js';
+import { canUseBlueInk } from './blue-ink-access.js';
 import { handleBlueInkCallback, handleBlueInkUpload } from './blue-ink.js';
 import { reportBotIncident, monitorBotOperation, pollBotMonitoring, listBotIncidents, incidentText } from './bot-monitoring.js';
 import { createDocumentTask } from './document-task.js';
@@ -220,20 +221,39 @@ function menuKeyboard(env) {
   };
 }
 
+async function workToolRows(env, userId) {
+  const [signature, contracts, ocr] = await Promise.all([
+    env.GEMINI_API_KEY && env.APPLICATIONS && canUseBlueInk(env, userId),
+    canFillContract(env, userId),
+    canTestPassportOcr(env, userId)
+  ]);
+  const rows = [];
+  if (signature) rows.push([{ text: '✍️ Подпись', callback_data: 'blueink:start' }]);
+  if (contracts) rows.push([{ text: '📝 Договор', callback_data: 'contract:open' }]);
+  if (ocr) rows.push([{ text: '🔎 Тест OCR паспорта', callback_data: 'passport-ocr:open' }]);
+  return rows;
+}
+
 async function personalMenuKeyboard(env, userId) {
   const keyboard = menuKeyboard(env);
-  const tools = [];
-  if (env.GEMINI_API_KEY && env.APPLICATIONS && await canUseBlueInk(env, userId)) {
-    tools.push({ text: '✍️ Подпись', callback_data: 'blueink:start' });
-  }
-  if (env.CONTRACT_SERVICE_TOKEN && await canFillContract(env, userId)) {
-    tools.push({ text: '📝 Договор', callback_data: 'contract:open' });
-  }
-  if (tools.length) keyboard.inline_keyboard.splice(-1, 0, tools);
-  if (canTestPassportOcr(env, userId)) {
-    keyboard.inline_keyboard.splice(-1, 0, [{ text: '🔎 Тест OCR паспорта', callback_data: 'passport-ocr:open' }]);
+  if ((await workToolRows(env, userId)).length) {
+    keyboard.inline_keyboard.splice(-1, 0, [{ text: '💼 Работа', callback_data: 'menu:work' }]);
   }
   return keyboard;
+}
+
+async function showWorkMenu(env, query) {
+  const { message, from } = query;
+  if (message.chat.type !== 'private' || String(message.chat.id) !== String(from?.id)) return;
+  const rows = await workToolRows(env, from.id);
+  if (!rows.length) return;
+  await closePassportOcrTest(env, from.id);
+  await telegram(env, 'editMessageText', {
+    chat_id: message.chat.id, message_id: message.message_id, text: '💼 Работа',
+    reply_markup: { inline_keyboard: [...rows, [
+      { text: '⬅️ Назад', callback_data: 'menu' }, { text: '🏠 Главное меню', callback_data: 'menu' }
+    ]] }
+  });
 }
 
 function servicesKeyboard() {
@@ -5019,21 +5039,24 @@ async function showAnalyticsUser(env, message, userId) {
   const signatureEnabled = await canCheckSignature(env, user.user_id);
   const scanEnabled = env.GEMINI_API_KEY && await canUseSbktsScan(env, user.user_id);
   const ftsEnabled = await canCheckFts(env, user.user_id);
-  const blueInkEnabled = await canUseBlueInk(env, user.user_id);
-  const contractEnabled = env.CONTRACT_SERVICE_TOKEN ? await hasContractAccess(env, user.user_id) : false;
+  const workAccess = await getWorkAccess(env, user.user_id);
+  const previousWorkAccess = workAccess === undefined && (await Promise.all([
+    canUseBlueInk(env, user.user_id), hasContractAccess(env, user.user_id), canTestPassportOcr(env, user.user_id)
+  ])).some(Boolean);
   const username = user.username ? `@${escapeHtml(user.username)}` : 'не указан';
   const name = [user.first_name, user.last_name].filter(Boolean).map(escapeHtml).join(' ') || 'не указано';
   const profile = user.username ? `\n<a href="https://t.me/${encodeURIComponent(user.username)}">Открыть профиль Telegram</a>` : '';
   const text = `👤 <b>Карточка пользователя</b>\n\nИмя: ${name}\nUsername: ${username}\nID: <code>${escapeHtml(user.user_id)}</code>\nПервый запуск: ${escapeHtml(user.first_seen_at)}\nПоследняя активность: ${escapeHtml(user.last_seen_at)}\nАктивных дней: ${user.active_days}\nДействий: ${user.actions}\nРасчётов: ${user.calculations}\nДоставка сообщений: ${user.chat_available ? 'доступна' : 'недоступна'}${profile}\nПроверка подписи: <b>${signatureEnabled ? 'включена' : 'выключена'}</b>`;
   await telegram(env, 'editMessageText', {
-    chat_id: message.chat.id, message_id: message.message_id, text: `${text}\nПроверка ФТС: <b>${ftsEnabled ? 'включена' : 'выключена'}</b>\nСиняя надпись: <b>${blueInkEnabled ? 'включена' : 'выключена'}</b>`, parse_mode: 'HTML',
+    chat_id: message.chat.id, message_id: message.message_id, text: `${text}\nПроверка ФТС: <b>${ftsEnabled ? 'включена' : 'выключена'}</b>\nРабота: <b>${workAccess ? 'доступ открыт' : previousWorkAccess ? 'ранее выданные права' : 'доступ закрыт'}</b>`, parse_mode: 'HTML',
     reply_markup: { inline_keyboard: [
       [{ text: signatureEnabled ? '🔐 Отключить проверку подписи' : '🔓 Включить проверку подписи', callback_data: `analytics:signature:${user.user_id}:${signatureEnabled ? 'off' : 'on'}` }],
       ...(env.GEMINI_API_KEY ? [[{ text: scanEnabled ? 'Отключить Gemini для сканов СБКТС' : 'Включить Gemini для сканов СБКТС',
         callback_data: `analytics:sbkts-scan:${user.user_id}:${scanEnabled ? 'off' : 'on'}` }]] : []),
       [{ text: ftsEnabled ? '🔐 Отключить проверку ФТС' : '🔓 Включить проверку ФТС', callback_data: `analytics:fts:${user.user_id}:${ftsEnabled ? 'off' : 'on'}` }],
-      [{ text: blueInkEnabled ? '🔐 Отключить синюю надпись' : '🔓 Включить синюю надпись', callback_data: `analytics:blueink:${user.user_id}:${blueInkEnabled ? 'off' : 'on'}` }],
-      [{ text: contractEnabled ? '🔐 Отключить договоры' : '🔓 Включить договоры', callback_data: `analytics:contracts:${user.user_id}:${contractEnabled ? 'off' : 'on'}` }],
+      ...(!workAccess ? [[{ text: '🔓 Открыть доступ к «Работе»', callback_data: `analytics:work:${user.user_id}:on` }]] : []),
+      ...(workAccess || previousWorkAccess
+        ? [[{ text: '🔐 Закрыть доступ к «Работе»', callback_data: `analytics:work:${user.user_id}:off` }]] : []),
       [{ text: '✉️ Написать', callback_data: `analytics:write:${user.user_id}` }],
       [{ text: '💬 Переписка', callback_data: `analytics:conversation:${user.user_id}:0` }],
       [{ text: '📜 История', callback_data: `analytics:history:${user.user_id}:0` }],
@@ -5123,25 +5146,13 @@ async function handleAnalyticsCallback(env, query) {
   } else if (data.startsWith('analytics:segment:')) {
     const [, , segment, offset] = data.split(':');
     await showAnalyticsUsers(env, message, segment, Math.max(0, Number(offset) || 0));
-  } else if (data.startsWith('analytics:blueink:')) {
-    const match = data.match(/^analytics:blueink:([1-9]\d{0,15}):(on|off)$/);
+  } else if (data.startsWith('analytics:work:')) {
+    const match = data.match(/^analytics:work:([1-9]\d{0,15}):(on|off)$/);
     if (!match) return true;
     const [, userId, action] = match;
     if (!await getAnalyticsUser(env.ANALYTICS_DB, userId)) return true;
     try {
-      await setBlueInkAccess(env, query.from.id, userId, action === 'on');
-    } catch {
-      await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: 'Не удалось сохранить доступ. Попробуйте ещё раз.' });
-      return true;
-    }
-    await showAnalyticsUser(env, message, userId);
-  } else if (data.startsWith('analytics:contracts:')) {
-    const match = data.match(/^analytics:contracts:([1-9]\d{0,15}):(on|off)$/);
-    if (!match) return true;
-    const [, userId, action] = match;
-    if (!await getAnalyticsUser(env.ANALYTICS_DB, userId)) return true;
-    try {
-      await setContractAccess(env, query.from.id, userId, action === 'on');
+      await setWorkAccess(env, query.from.id, userId, action === 'on');
     } catch {
       await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: 'Не удалось сохранить доступ. Попробуйте ещё раз.' });
       return true;
@@ -5458,6 +5469,7 @@ async function handleUpdate(env, update) {
     else await sendInfoMessage(env, query.message.chat.id, query.data === 'paymentnav:details' ? 'payment_details' : 'payment');
   }
   else if (query.data === 'menu') await editMenu(env, query.message);
+  else if (query.data === 'menu:work') await showWorkMenu(env, query);
   else if (query.data === 'menu:services') await showServices(env, query.message);
   else if (query.data === 'menu:util') await showUtilStart(env, query.message);
   else if (query.data === 'menu:declaration') await sendDeclarationStart(env, query.message.chat.id, query.from?.id || query.message.chat.id);
