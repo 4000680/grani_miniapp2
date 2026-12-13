@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { canTestPassportOcr, handlePassportOcrCallback, handlePassportOcrMessage } from '../src/passport-ocr-pilot.js';
 
-test('pilot is admin-only and sends documents solely to the VPS', async t => {
+test('pilot defaults to the admin and sends documents solely to the VPS', async t => {
   const admin = { id: 21 };
   const chat = { id: 21, type: 'private' };
   const requests = [];
@@ -36,8 +36,8 @@ test('pilot is admin-only and sends documents solely to the VPS', async t => {
     return Response.json({ series: '0012', number: '003456', issued: '', issuer: 'Тестовый отдел' });
   });
 
-  assert.equal(canTestPassportOcr(env, 99), false);
-  assert.equal(canTestPassportOcr(env, 21), true);
+  assert.equal(await canTestPassportOcr(env, 99), false);
+  assert.equal(await canTestPassportOcr(env, 21), true);
   await handlePassportOcrCallback(env, { data: 'passport-ocr:open', from: { id: 99 }, message: { chat: { id: 99, type: 'private' } } }, send);
   assert.equal(sent.length, 0);
   await handlePassportOcrCallback(env, { data: 'passport-ocr:open', from: admin, message: { chat } }, send);

@@ -1,3 +1,6 @@
+import { getWorkAccess } from '../src/work-access.js';
+import { hasContractAccess } from '../src/contract-access.js';
+import { canTestPassportOcr } from '../src/passport-ocr-pilot.js';
 import { createDocumentTask } from '../src/document-task.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -314,7 +317,7 @@ test('administrator card grants and revokes FTS independently; ordinary and grou
   const env = fixture(t), calls = [];
   const source = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
   const extract = name => { const start = source.indexOf(`async function ${name}(`); return source.slice(start, source.indexOf('\n}', start) + 2); };
-  const context = vm.createContext({reportBotIncident:async()=>{}, canUseBlueInk:async()=>false,canCheckSignature: async () => false, canCheckFts, setFtsAccess, escapeHtml: String,
+  const context = vm.createContext({ getWorkAccess, hasContractAccess, canTestPassportOcr, reportBotIncident:async()=>{}, canUseBlueInk:async()=>false,canCheckSignature: async () => false, canCheckFts, setFtsAccess, escapeHtml: String,
     getAnalyticsUser: async (_db, id) => ({ user_id: id }), clearAdminSession: async () => {},
     telegram: async (_env, method, data) => calls.push(data) });
   vm.runInContext(extract('showAnalyticsUser') + '\n' + extract('handleAnalyticsCallback'), context);

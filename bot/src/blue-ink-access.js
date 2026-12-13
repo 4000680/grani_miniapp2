@@ -1,3 +1,5 @@
+import { getWorkAccess } from './work-access.js';
+
 const initialized = new WeakMap();
 const validId = value => /^[1-9]\d{0,15}$/.test(String(value || ''));
 
@@ -15,6 +17,8 @@ async function ensureSchema(db) {
 export async function canUseBlueInk(env, userId) {
   if (!validId(userId)) return false;
   if (!env.ANALYTICS_DB) return false;
+  const workAccess = await getWorkAccess(env, userId);
+  if (workAccess !== undefined) return workAccess;
   try {
     await ensureSchema(env.ANALYTICS_DB);
     const row = await env.ANALYTICS_DB.prepare('SELECT enabled FROM blue_ink_access WHERE user_id=?').bind(String(userId)).first();

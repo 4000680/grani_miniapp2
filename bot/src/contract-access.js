@@ -1,3 +1,5 @@
+import { getWorkAccess } from './work-access.js';
+
 const initialized = new WeakMap();
 const validId = value => /^[1-9]\d{0,15}$/.test(String(value || ''));
 
@@ -13,6 +15,8 @@ async function schema(db) {
 
 export async function hasContractAccess(env, userId) {
   if (!validId(userId) || !env.ANALYTICS_DB) return false;
+  const workAccess = await getWorkAccess(env, userId);
+  if (workAccess !== undefined) return workAccess;
   try {
     await schema(env.ANALYTICS_DB);
     const row = await env.ANALYTICS_DB.prepare('SELECT enabled FROM contract_access WHERE user_id=?').bind(String(userId)).first();
