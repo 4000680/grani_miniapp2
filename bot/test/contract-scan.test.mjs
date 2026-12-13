@@ -4,10 +4,20 @@ import { strFromU8, unzipSync } from 'fflate';
 import { PDFDocument } from 'pdf-lib';
 import { handleContractCallback, handleContractMessage } from '../src/contract-flow.js';
 
+const styles = [
+  { font: 'Times New Roman', halfPoints: 22, bold: false, italic: false, underline: false },
+  { font: 'Arial', halfPoints: 28, bold: true, italic: false, underline: true }
+];
+const para = (text, style = 0, align = 'left') => ({ align, indent: 0, runs: [{ text, style }] });
+const block = (text, style, align) => ({ ...para(text, style, align), widths: [], rows: [], borders: false });
+const cell = (text, style, span = 1) => ({ ...para(text, style), span });
 const page = [
-  { kind: 'heading', text: 'Договор купли-продажи', rows: [] },
-  { kind: 'table', text: '', rows: [['Марка', 'TEST & Co <1>']] },
-  { kind: 'p', text: 'Сумма: [неразборчиво]', rows: [] }
+  block('Договор купли-продажи', 1, 'center'),
+  {
+    align: 'left', indent: 0, runs: [], widths: [30, 70], borders: true,
+    rows: [[cell('Транспортное средство', 1, 2)], [cell('Марка'), cell('TEST & Co <1>')]]
+  },
+  block('Сумма: [неразборчиво]')
 ];
 const jpeg = Uint8Array.of(255, 216, 255, 217);
 const message = { chat: { type: 'private', id: 123 }, from: { id: 123 }, message_id: 47 };
@@ -53,7 +63,7 @@ function mockProviders(t, bytes, pages) {
     assert.equal(new URL(url).hostname, 'generativelanguage.googleapis.com');
     assert.equal(options.redirect, 'manual');
     return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({
-      readable: true, needsReview: false, pages
+      readable: true, needsReview: false, styles, pages
     }) }] } }] });
   });
 }
@@ -67,7 +77,7 @@ test('authorized contract menu opens scan, produces editable Word and retains on
   assert.ok(menu.some(button => button.text === 'ЛОГ'));
   const scan = menu.find(button => button.callback_data === 'contract:scan');
   await bot.press(scan.callback_data);
-  assert.match(bot.calls.at(-1).body.text, /Gemini/);
+  assert.equal(bot.calls.at(-1).body.text, 'Загрузите документ, и я преобразую его в Word.');
   assert.deepEqual(Object.keys(bot.draft()).sort(), ['id', 'preview', 'stage']);
   const photo = { photo: [{ file_id: 'photo' }] };
   await Promise.all([bot.upload(photo), bot.upload(photo)]);
@@ -75,12 +85,19 @@ test('authorized contract menu opens scan, produces editable Word and retains on
   assert.equal(bot.draft(), undefined);
   const documents = bot.calls.filter(call => call.method === 'sendDocument');
   assert.equal(documents.length, 1);
+  const progress = bot.calls.findIndex(call => call.body.text === 'Файл загружен. Обрабатываю…');
+  assert.ok(progress >= 0 && progress < bot.calls.findIndex(call => call.method === 'getFile'));
+  assert.ok(progress < bot.calls.findIndex(call => call.method === 'sendDocument'));
   const body = documents[0].body;
   assert.match(body.get('caption'), /неточности/);
   const archive = unzipSync(new Uint8Array(await body.get('document').arrayBuffer()));
   const xml = strFromU8(archive['word/document.xml']);
   assert.match(xml, /Договор купли-продажи/);
   assert.match(xml, /<w:tbl>/);
+  assert.match(xml, /<w:rFonts w:ascii="Arial"/);
+  assert.match(xml, /<w:b\/><w:sz w:val="28"\/><w:szCs w:val="28"\/><w:u w:val="single"\/>/);
+  assert.match(xml, /<w:gridCol w:w="2722"\/><w:gridCol w:w="6350"\/>/);
+  assert.match(xml, /<w:gridSpan w:val="2"\/>/);
   assert.match(xml, /TEST &amp; Co &lt;1&gt;/);
   assert.ok(!bot.calls.some(call => call.method === 'deleteMessage' && call.body.message_id === message.message_id));
 });
@@ -90,7 +107,7 @@ test('accepts a multipage PDF with page breaks and a clean caption', async t => 
   const pdf = await PDFDocument.create();
   pdf.addPage();
   pdf.addPage();
-  const pages = [[page[0]], [{ kind: 'p', text: 'Условия договора', rows: [] }]];
+  const pages = [[page[0]], [block('Условия договора')]];
   mockProviders(t, await pdf.save(), pages);
   await bot.press('contract:scan');
   await bot.upload({ document: { file_id: 'pdf', file_name: 'scan.pdf' } });
@@ -109,9 +126,9 @@ test('refuses unauthorized access and keeps the scan prompt available if recogni
   await bot.press('contract:scan');
   await bot.upload({ document: { file_id: 'big', file_name: 'scan.pdf', file_size: 9 * 1024 * 1024 } });
   assert.equal(request.mock.callCount(), 0);
-  assert.match(bot.calls.at(-1).body.text, /8 МБ/);
+  assert.ok(bot.calls.some(call => /8 МБ/.test(call.body.text || '')));
   await bot.upload({ photo: [{ file_id: 'photo' }] });
-  assert.match(bot.calls.at(-1).body.text, /распознать договор целиком/);
+  assert.ok(bot.calls.some(call => /распознать договор целиком/.test(call.body.text || '')));
   assert.equal(bot.draft().stage, 'scan');
   assert.ok(!bot.calls.some(call => call.method === 'sendDocument'));
 });

@@ -206,6 +206,7 @@ async function handleScanUpload(env, message, send, store, draft) {
   }
   if (!await store.claimContractDraft(draft.id, 'scan', 'scan-reading')) return;
   let stage = 'scan-reading';
+  const progress = await send(env, 'sendMessage', { chat_id, text: 'Файл загружен. Обрабатываю…' }).catch(() => null);
   try {
     const { word, needsReview } = await scanContractToWord(env, attachment, send);
     if (!await store.claimContractDraft(draft.id, stage, 'scan-sending')) return;
@@ -228,6 +229,8 @@ async function handleScanUpload(env, message, send, store, draft) {
       await send(env, 'sendMessage', { chat_id, text });
     }
     return;
+  } finally {
+    if (progress?.message_id) await send(env, 'deleteMessage', { chat_id, message_id: progress.message_id }).catch(() => {});
   }
   const done = await store.clearContractDraft(draft.id);
   if (done?.preview) await send(env, 'deleteMessage', { chat_id, message_id: done.preview }).catch(() => {});
@@ -244,7 +247,7 @@ export async function handleContractCallback(env, query, send) {
     if (!env.GEMINI_API_KEY) return true;
     const previous = await store.getContractDraft();
     const draft = await show(send, env, userId, { id: crypto.randomUUID().slice(0, 12), stage: 'scan' },
-      'Отправьте одно фото договора или PDF до 8 МБ и 8 страниц. Файл передаётся Gemini для распознавания. Бот вернёт редактируемый Word.',
+      'Загрузите документ, и я преобразую его в Word.',
       [[{ text: '← Договор', callback_data: 'contract:open' }, { text: 'Главное меню', callback_data: 'calc:result:menu' }]],
       previous?.preview);
     await store.saveContractDraft(draft);
