@@ -200,7 +200,14 @@ const scanErrors = {
   SIZE: 'Файл больше 8 МБ. Уменьшите размер и отправьте его снова.',
   PAGES: 'В PDF должно быть от 1 до 8 страниц. Отправьте документ по частям.',
   FORMAT: 'Не удалось прочитать файл. Пришлите фото в JPEG, PNG или WebP либо PDF без пароля.',
-  UNREADABLE: 'Не удалось распознать договор целиком. Пришлите более чёткий скан или разделите PDF на части.'
+  UNREADABLE: 'Не удалось распознать договор целиком. Пришлите более чёткий скан или разделите PDF на части.',
+  DOWNLOAD: 'Не удалось загрузить файл из Telegram. Отправьте его ещё раз. Код SCAN_DOWNLOAD.',
+  OPENAI_TIMEOUT: 'OpenAI не успел распознать договор. Попробуйте отправить PDF по одной странице. Код SCAN_OPENAI_TIMEOUT.',
+  OPENAI_QUOTA: 'Исчерпан лимит OpenAI. Обратитесь к администратору. Код SCAN_OPENAI_QUOTA.',
+  OPENAI_ACCESS: 'OpenAI отклонил доступ. Обратитесь к администратору. Код SCAN_OPENAI_ACCESS.',
+  OPENAI_RATE_LIMIT: 'Слишком много запросов к OpenAI. Попробуйте позже. Код SCAN_OPENAI_RATE_LIMIT.',
+  OPENAI_REQUEST: 'OpenAI отклонил запрос на распознавание. Обратитесь к администратору. Код SCAN_OPENAI_REQUEST.',
+  OPENAI_UNAVAILABLE: 'OpenAI временно недоступен. Попробуйте позже. Код SCAN_OPENAI_UNAVAILABLE.'
 };
 
 async function handleScanUpload(env, message, send, store, draft) {
@@ -229,9 +236,13 @@ async function handleScanUpload(env, message, send, store, draft) {
     ] }));
     await send(env, 'sendDocument', body);
   } catch (error) {
+    const code = Object.hasOwn(scanErrors, error?.message) ? error.message
+      : stage === 'scan-sending' ? 'DELIVERY' : 'WORD';
+    console.warn('contract_scan_failed', { code });
     if (await store.claimContractDraft(draft.id, stage, 'scan')) {
-      const text = Object.hasOwn(scanErrors, error?.message) ? scanErrors[error.message]
-        : 'Не удалось подготовить Word. Попробуйте ещё раз.';
+      const text = scanErrors[code] || (code === 'DELIVERY'
+        ? 'Word готов, но не удалось отправить его через Telegram. Код SCAN_DELIVERY.'
+        : 'Не удалось подготовить Word. Попробуйте ещё раз. Код SCAN_WORD.');
       await send(env, 'sendMessage', { chat_id, text });
     }
     return;

@@ -79,6 +79,15 @@ function transcriptionInstructions(pageCount) {
   ].join(' ');
 }
 
+async function openAIError(response) {
+  const payload = await response.json().catch(() => null);
+  if (payload?.error?.code === 'insufficient_quota') return new Error('OPENAI_QUOTA');
+  if (response.status === 401 || response.status === 403) return new Error('OPENAI_ACCESS');
+  if (response.status === 429) return new Error('OPENAI_RATE_LIMIT');
+  if (response.status === 400 || response.status === 404) return new Error('OPENAI_REQUEST');
+  return new Error('OPENAI_UNAVAILABLE');
+}
+
 async function transcribeWithOpenAI(env, bytes, mimeType, instructions, signal) {
   const data = `data:${mimeType};base64,${base64(bytes)}`;
   const document = mimeType === 'application/pdf'
@@ -96,9 +105,13 @@ async function transcribeWithOpenAI(env, bytes, mimeType, instructions, signal) 
       reasoning: { effort: 'minimal' },
       max_output_tokens: 16_000
     })
+  }).catch(error => {
+    throw new Error(signal.aborted || error?.name === 'TimeoutError' ? 'OPENAI_TIMEOUT' : 'OPENAI_UNAVAILABLE');
   });
-  if (!response.ok) throw new Error('PROVIDER');
-  const result = await response.json();
+  if (!response.ok) throw await openAIError(response);
+  const result = await response.json().catch(() => {
+    throw new Error(signal.aborted ? 'OPENAI_TIMEOUT' : 'OPENAI_UNAVAILABLE');
+  });
   if (result.status !== 'completed') throw new Error('UNREADABLE');
   return (result.output || []).filter(item => item.type === 'message' && item.role === 'assistant')
     .flatMap(item => item.content || []).filter(part => part.type === 'output_text').map(part => part.text).join('');
@@ -262,15 +275,26 @@ function makeWord({ pages, styles }, size, positioned) {
   });
 }
 
+async function downloadScan(env, attachment, send, signal) {
+  try {
+    const file = await send(env, 'getFile', { file_id: attachment.file_id }, { signal });
+    if (!file?.file_path) throw new Error('DOWNLOAD');
+    const source = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`, { signal });
+    if (!source.ok) throw new Error('DOWNLOAD');
+    checkSize(Number(source.headers.get('content-length')));
+    return new Uint8Array(await source.arrayBuffer());
+  } catch (error) {
+    if (error?.message === 'SIZE') throw error;
+    throw new Error('DOWNLOAD');
+  }
+}
+
 export async function scanContractToWord(env, attachment, send) {
   checkSize(attachment.file_size);
-  const signal = AbortSignal.timeout(22_000);
-  const file = await send(env, 'getFile', { file_id: attachment.file_id }, { signal });
-  if (!file?.file_path) throw new Error('DOWNLOAD');
-  const source = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`, { signal });
-  if (!source.ok) throw new Error('DOWNLOAD');
-  checkSize(Number(source.headers.get('content-length')));
-  const bytes = new Uint8Array(await source.arrayBuffer());
+  const overallSignal = AbortSignal.timeout(env.OPENAI_API_KEY ? 26_000 : 22_000);
+  const downloadSignal = env.OPENAI_API_KEY
+    ? AbortSignal.any([overallSignal, AbortSignal.timeout(8_000)]) : overallSignal;
+  const bytes = await downloadScan(env, attachment, send, downloadSignal);
   checkSize(bytes.length);
   const mimeType = mimeOf(bytes);
   if (mimeType !== attachment.mimeType) throw new Error('FORMAT');
@@ -294,7 +318,7 @@ export async function scanContractToWord(env, attachment, send) {
       && [first.width, first.height].every(dimension => dimension >= 3600 && dimension <= 31680);
     if (sameSize) size = first;
   }
-  const result = await transcribe(env, bytes, mimeType, pages, signal);
+  const result = await transcribe(env, bytes, mimeType, pages, overallSignal);
   const uncertain = /\[(?:неразборчиво|нечитаемо)\]/iu;
   const positioned = sameSize && result.pages.every(positionable);
   const needsReview = !positioned || result.needsReview !== false || documentRuns(result.pages).some(run => uncertain.test(run.text));

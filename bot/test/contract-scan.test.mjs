@@ -195,3 +195,33 @@ test('OpenAI-only contract scans accept a PDF without any Gemini key', async t =
   await bot.upload({ document: { file_id: 'pdf', file_name: 'test.pdf' } });
   assert.ok(bot.calls.some(call => call.method === 'sendDocument'));
 });
+
+test('reports OpenAI quota failures without exposing provider details or retrying', async t => {
+  const bot = makeBot({ OPENAI_API_KEY: 'synthetic' });
+  const request = t.mock.method(globalThis, 'fetch', async url => {
+    if (new URL(url).hostname === 'api.telegram.org') return new Response(jpeg);
+    return Response.json({ error: {
+      code: 'insufficient_quota', message: 'private provider detail'
+    } }, { status: 429 });
+  });
+  const log = t.mock.method(console, 'warn', () => {});
+  await bot.press('contract:scan');
+  await bot.upload({ photo: [{ file_id: 'photo' }] });
+  assert.equal(request.mock.callCount(), 2);
+  assert.match(bot.calls.find(call => call.body.text?.includes('SCAN_OPENAI_QUOTA'))?.body.text || '', /лимит OpenAI/);
+  assert.equal(bot.draft().stage, 'scan');
+  assert.deepEqual(log.mock.calls[0].arguments, ['contract_scan_failed', { code: 'OPENAI_QUOTA' }]);
+});
+
+test('reports an OpenAI timeout separately from a Word generation failure', async t => {
+  const bot = makeBot({ OPENAI_API_KEY: 'synthetic' });
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (new URL(url).hostname === 'api.telegram.org') return new Response(jpeg);
+    throw new DOMException('request timed out', 'TimeoutError');
+  });
+  t.mock.method(console, 'warn', () => {});
+  await bot.press('contract:scan');
+  await bot.upload({ photo: [{ file_id: 'photo' }] });
+  assert.ok(bot.calls.some(call => call.body.text?.includes('SCAN_OPENAI_TIMEOUT')));
+  assert.equal(bot.draft().stage, 'scan');
+});
