@@ -64,7 +64,7 @@ test('private menu preserves permissions, callbacks, app URL and neutral seconda
   }
 });
 
-test('document details, signature, inline copy and all actions collapse together after markup edits', async () => {
+test('document details collapse while identity, copy and actions stay visible after markup edits', async () => {
   const h = harness();
   const text = '✅ <b>СБКТС распознан</b>\n\nА &amp; Б / VIN\n\nПодпись проверена\n\nМощность\n\nПени';
   const rows = [[{ text: '⧉', copy_text: { text: 'А & Б / VIN' } }],
@@ -73,7 +73,13 @@ test('document details, signature, inline copy and all actions collapse together
   await h.send('editMessageReplyMarkup', { chat_id: 1, message_id: 8, reply_markup: {inline_keyboard:rows} });
   for (const call of h.calls) {
     const html = call.data.rich_message.html;
-    assert.match(html, /^<details><summary>✅ <b>СБКТС распознан<\/b><\/summary><p>А &amp; Б \/ VIN <tg-button type="copy_text" text="А &amp; Б \/ VIN">⧉<\/tg-button>.*Подпись.*Мощность.*Пени.*calc:result:menu.*<\/details>$/);
-    assert.doesNotMatch(html, /blockquote/);
+    assert.ok(html.startsWith('<p>✅ <b>СБКТС распознан</b></p><p>А &amp; Б / VIN <tg-button type="copy_text" text="А &amp; Б / VIN">⧉</tg-button></p>'));
+    const quoteStart = html.indexOf('<blockquote expandable>');
+    const quoteEnd = html.indexOf('</blockquote>');
+    assert.ok(quoteStart > 0 && quoteEnd > quoteStart);
+    assert.match(html.slice(quoteStart, quoteEnd), /Подпись.*Мощность.*Пени/);
+    assert.doesNotMatch(html.slice(quoteStart, quoteEnd), /tg-button|VIN/);
+    assert.match(html.slice(quoteEnd), /data="calc:result:menu"/);
+    assert.doesNotMatch(html, /<details>/);
   }
 });
