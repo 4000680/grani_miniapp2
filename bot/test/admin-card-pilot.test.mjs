@@ -78,6 +78,7 @@ test('document details collapse while identity, copy and actions stay visible af
     const quoteEnd = html.indexOf('</blockquote>');
     assert.ok(quoteStart > 0 && quoteEnd > quoteStart);
     assert.match(html.slice(quoteStart, quoteEnd), /Подпись.*Мощность.*Пени/);
+    assert.equal(html.slice(quoteStart, quoteEnd), '<blockquote expandable><p>Подпись проверена<br>Мощность<br>Пени</p>');
     assert.doesNotMatch(html.slice(quoteStart, quoteEnd), /tg-button|VIN/);
     assert.match(html.slice(quoteEnd), /data="calc:result:menu"/);
     assert.doesNotMatch(html, /<details>/);
