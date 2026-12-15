@@ -8,8 +8,8 @@ const source = await readFile(new URL('../src/index.js', import.meta.url), 'utf8
 test('первый запуск показывает полное приветствие, а главное меню — короткое', () => {
   assert.match(source, /const START_MENU_TEXT = \[/);
   assert.match(source, /const MENU_TEXT = \[/);
-  assert.match(source, /command === '\/start'\) \{\s*await telegram\(env, 'setMyCommands', \{\s*commands: \[\s*\{ command: 'menu', description: 'Главное меню' \}\s*\]\s*\}\);\s*await telegram\(env, 'setChatMenuButton', \{\s*menu_button: \{ type: 'commands' \}\s*\}\);\s*await sendMenu\(env, update\.message\.chat\.id, START_MENU_TEXT\)/);
-  assert.match(source, /if \(command === '\/menu' \|\| command === '\/help'\) \{\s*await sendMenu\(env, update\.message\.chat\.id\)/);
+  assert.match(source, /command === '\/start'\) \{\s*await telegram\(env, 'setMyCommands', \{\s*commands: \[\s*\{ command: 'menu', description: 'Главное меню' \}\s*\]\s*\}\);\s*await telegram\(env, 'setChatMenuButton', \{\s*menu_button: \{ type: 'commands' \}\s*\}\);\s*await acceptedPilotCommand\(env, update\.message, \(\) => sendMenu\(env, update\.message\.chat\.id, START_MENU_TEXT\)/);
+  assert.match(source, /if \(command === '\/menu' \|\| command === '\/help'\) \{\s*await acceptedPilotCommand\(env, update\.message, \(\) => sendMenu\(env, update\.message\.chat\.id\)/);
 });
 
 
@@ -66,7 +66,7 @@ test('нижняя кнопка Telegram по умолчанию открыва�
   assert.match(source, /\{ command: 'menu', description: 'Главное меню' \}/);
   assert.match(source, /'setChatMenuButton', \{\s*chat_id: chatId, menu_button: \{ type: 'commands'/);
   assert.match(source, /keyboard: \[\[\{ text: '🏠 Главное меню' \}, \{ text: '💼 Работа' \}\]\]/);
-  assert.match(source, /if \(text === '\/test_declaration'\) return openDeclarationPilot/);
+  assert.match(source, /if \(text === '\/test_declaration'\) return acceptedPilotCommand.*openDeclarationPilot/);
 });
 
 

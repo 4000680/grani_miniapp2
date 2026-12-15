@@ -1087,9 +1087,35 @@ async function discardWorkingCard(env, message, userId = message?.chat?.id) {
   await releaseTemporaryMessage(env, userId, message.message_id);
 }
 
+async function retirePilotMenus(env, userId, chatId, keep) {
+  if (!env.APPLICATIONS || !declarationPilotAllowed(env, chatId, userId)) return;
+  const store = applicationsStub(env, userId);
+  if (!await store.getAdminCardPilot()) return;
+  const flow = await getMessageFlowState(env, userId);
+  for (const id of mergeTemporaryMessageIds(flow?.temporaryMessageIds)) {
+    if (id === keep) continue;
+    const card = await store.getAdminPilotCard(id);
+    if (!card || isPermanentResultText(card.text?.replace(/<[^>]+>/g, ''))) continue;
+    const rows = card.reply_markup?.inline_keyboard || [];
+    if (card.text === MENU_TEXT || card.text === START_MENU_TEXT || card.text === UTIL_START_TEXT ||
+        card.text === '💼 Работа' || rows.flat().some(b => b.callback_data === 'menu:declaration')) {
+      await deleteBotMessage(env, chatId, id, 'Pilot navigation cleanup');
+    }
+  }
+}
+
+async function acceptedPilotCommand(env, message, action) {
+  const result = await action();
+  const id = message.chat.id;
+  if (message.chat.type === 'private' && declarationPilotAllowed(env, id, message.from?.id) &&
+      (['/test_declaration', '/pilot_off'].includes(message.text.trim()) || await applicationsStub(env, id)?.getAdminCardPilot())) {
+    await deleteBotMessage(env, id, message.message_id, 'Pilot command cleanup');
+  }
+  return result;
+}
+
 async function cleanupTemporaryMessages(env, userId, chatId, exceptMessageId = null) {
-  // Рабочие карточки остаются в истории: очищаем только служебную привязку
-  // к текущему сценарию, а не сообщения пользователя или бота.
+  await retirePilotMenus(env, userId, chatId, exceptMessageId).catch(() => console.warn('Pilot menu cleanup failed'));
   if (exceptMessageId) await setMessageFlowState(env, userId, { temporaryMessageIds: [exceptMessageId] });
   else await clearMessageFlowState(env, userId);
 }
@@ -2223,7 +2249,7 @@ async function handleCustomsReply(env, message) {
     env,
     userId,
     state,
-    message.reply_to_message?.message_id
+    state.declarationRichCard ? null : message.reply_to_message?.message_id
   );
 
   if (stage === 'catalog-input' && ['passenger', 'electric', 'under3', 'pickup'].includes(mode)) {
@@ -3322,6 +3348,12 @@ async function runCatalogTextSearch(env, message, parsed) {
     text: '🔎 Ищу автомобиль в шаблоне СЭП…'
   });
   await trackTemporaryMessage(env, userId, status.message_id);
+  const acceptedQuery = async () => {
+    if (env.APPLICATIONS && message.message_id && message.from?.id === message.chat.id && !message.from.is_bot &&
+        declarationPilotAllowed(env, message.chat.id, userId) && await applicationsStub(env, userId)?.getAdminCardPilot()) {
+      await deleteBotMessage(env, message.chat.id, message.message_id, 'Accepted vehicle search');
+    }
+  };
   const original = parsed.catalogOriginal || parsed;
   const aiKeyboard = keyboard => withCatalogAi(env, message, original, keyboard);
   try {
@@ -3415,10 +3447,12 @@ async function runCatalogTextSearch(env, message, parsed) {
         parse_mode: 'HTML',
         reply_markup: catalogModificationKeyboard(modifications, 0)
       });
+      await acceptedQuery();
       return true;
     }
     const selected = modifications[0];
     await showCatalogModification(env, status, selected.brandIndex, selected.modelIndex, selected.year, parsed);
+    await acceptedQuery();
   } catch (error) {
     await telegram(env, 'editMessageText', {
       chat_id: message.chat.id,
@@ -3880,6 +3914,10 @@ async function finishDocumentCalculation(env, message, status, declarationState,
   if (!vehicle.issueDate) await sendIssueDatePrompt(env, message.chat.id, cases);
   await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id, declarationState?.contractButton).catch(() => null);
   await saveUtilYearContext(env, userId, vehicle, deadline);
+  if (env.APPLICATIONS && message.document && message.chat.type === 'private' && message.from?.id === message.chat.id &&
+      declarationPilotAllowed(env, message.chat.id, userId) && await applicationsStub(env, userId)?.getAdminCardPilot().catch(() => false)) {
+    await deleteBotMessage(env, userId, message.message_id, 'Accepted document cleanup');
+  }
 }
 
 async function resolveDocumentClarification(env, message, status, declarationState, controlled) {
@@ -4279,6 +4317,7 @@ async function closeBlueInkPrompt(env, userId) {
 }
 
 async function sendMenu(env, chatId, text = MENU_TEXT, keyboard = null) {
+  const previous = env.APPLICATIONS && declarationPilotAllowed(env, chatId, chatId) ? await getCustomsState(env, chatId) : null;
   await closePassportOcrTest(env, chatId);
   if (env.CONTRACT_SERVICE_TOKEN && Number(chatId) > 0) await closeContractDraft(env, chatId, telegram);
   await closeBlueInkPrompt(env, chatId);
@@ -4294,6 +4333,10 @@ async function sendMenu(env, chatId, text = MENU_TEXT, keyboard = null) {
     reply_markup: keyboard || await personalMenuKeyboard(env, chatId)
   });
   await trackTemporaryMessage(env, chatId, sent.message_id);
+  if (previous?.declarationRichCard && previous.declarationCardId && previous.stage !== 'result' &&
+      previous.declarationCardId !== previous.declarationResultId) {
+    await deleteBotMessage(env, chatId, previous.declarationCardId);
+  }
   return sent;
 }
 
@@ -4658,7 +4701,7 @@ async function configurePilotMenu(env, chatId, enabled = true, note = '') {
       ]
     });
   }
-  await telegram(env, 'sendMessage', {
+  return telegram(env, 'sendMessage', {
     chat_id: chatId,
     text: enabled ? note || 'Быстрые кнопки: «Главное меню» и «Работа».' : 'Тестовое оформление выключено.',
     reply_markup: enabled ? {
@@ -4671,9 +4714,12 @@ async function configurePilotMenu(env, chatId, enabled = true, note = '') {
 async function setAdminPilotMode(env, chatId, enabled) {
   const store = applicationsStub(env, chatId);
   if (!store) return telegram(env, 'sendMessage', { chat_id: chatId, text: 'Тестовое оформление сейчас недоступно.' });
+  if (!enabled) await retirePilotMenus(env, chatId, chatId).catch(() => null);
   await store.setAdminCardPilot(enabled);
-  await configurePilotMenu(env, chatId, enabled);
-  return sendMenu(env, chatId);
+  const notice = await configurePilotMenu(env, chatId, enabled);
+  const menu = await sendMenu(env, chatId);
+  if (enabled) await deleteBotMessage(env, chatId, notice?.message_id);
+  return menu;
 }
 
 async function openDeclarationPilot(env, chatId) {
@@ -4682,9 +4728,11 @@ async function openDeclarationPilot(env, chatId) {
   await closeBlueInkPrompt(env, chatId);
   await clearServiceSession(env, chatId);
   await clearSupportSession(env, chatId);
-  await configurePilotMenu(env, chatId, true,
+  const notice = await configurePilotMenu(env, chatId, true,
     'Пилот расчёта по декларации. Загруженные файлы и принятые суммы будут убираться из чата по ходу расчёта.');
-  return sendDeclarationStart(env, chatId, chatId, { pilot: true });
+  const card = await sendDeclarationStart(env, chatId, chatId, { pilot: true });
+  await deleteBotMessage(env, chatId, notice?.message_id);
+  return card;
 }
 
 async function showDeclarationStep(env, chatId, userId, state, payload) {
@@ -4882,14 +4930,17 @@ function declarationResultText(state, payment) {
 async function sendDeclarationStart(env, chatId, userId = chatId, { pilot } = {}) {
   pilot ??= declarationPilotAllowed(env, chatId, userId) && await applicationsStub(env, userId)?.getAdminCardPilot();
   const previous = pilot ? await getCustomsState(env, userId) : null;
-  await cleanupTemporaryMessages(env, userId, chatId);
-  await setCustomsState(env, userId, { mode: 'declaration', stage: 'input' });
+  if (!pilot) {
+    await cleanupTemporaryMessages(env, userId, chatId);
+    await setCustomsState(env, userId, { mode: 'declaration', stage: 'input' });
+  }
   const sent = pilot ? await telegram(env, 'sendRichMessage', {
     chat_id: chatId, ...declarationCardPayload({ text: DECLARATION_START_TEXT, reply_markup: declarationKeyboard() })
   }) : await telegram(env, 'sendMessage', { chat_id: chatId, text: DECLARATION_START_TEXT, parse_mode: 'HTML' });
   if (pilot) {
     await setCustomsState(env, userId, { mode: 'declaration', stage: 'input', declarationCardId: sent.message_id, declarationRichCard: true });
-    if (previous?.declarationCardId) await deleteBotMessage(env, chatId, previous.declarationCardId);
+    await cleanupTemporaryMessages(env, userId, chatId);
+    if (previous?.declarationCardId && previous.declarationCardId !== previous.declarationResultId) await deleteBotMessage(env, chatId, previous.declarationCardId);
   }
   await trackTemporaryMessage(env, userId, sent.message_id);
   return sent;
@@ -5053,6 +5104,9 @@ async function handleDeclarationReply(env, message) {
       await setCustomsState(env, userId, { ...state, stage: 'country', ftsName: message.text.trim(), ftsNameSource: message.declarationNameSource || 'fts', priceName: found.exact.name, priceRub: found.exact.price, nameClarificationRequired });
       const sent = await sendStep({ text: `✅ <b>${nameClarificationRequired ? 'Наименование найдено в перечне; требуется уточнение документа' : 'Точное совпадение найдено'}</b>\n\n<b>Наименование:</b> ${escapeHtml(found.exact.name)}\n<b>Стоимость:</b> ${formatMoney(found.exact.price, true)}\n\n${nameClarificationRequired ? DECLARATION_NAME_WARNING + '\n\n' : ''}Выберите страну, в которой выдана декларация:`, parse_mode: 'HTML', reply_markup: declarationCountryKeyboard() });
       await trackTemporaryMessage(env, userId, sent.message_id);
+      if (state.declarationRichCard && message.message_id && !message.declarationNameSource) {
+        await deleteBotMessage(env, message.chat.id, message.message_id, 'Accepted declaration name');
+      }
       return true;
     }
     const next = { ...state, stage: 'price-choice', ftsName: message.text.trim(), ftsNameSource: message.declarationNameSource || 'fts', closest: found.closest, nameClarificationRequired: true };
@@ -5184,10 +5238,16 @@ async function handleDeclarationCallback(env, query) {
     return;
   }
   if (query.data === 'declaration:back:start') {
+    if (state.declarationRichCard && state.stage === 'input' && state.declarationCardId === message.message_id &&
+        declarationPilotAllowed(env, message.chat.id, userId)) return sendMenu(env, message.chat.id);
     if (!state.declarationCardId) return sendDeclarationStart(env, message.chat.id, userId);
     const input = { mode: 'declaration', stage: 'input', declarationCardId: state.declarationCardId,
       declarationRichCard: state.declarationRichCard };
     await setCustomsState(env, userId, input);
+    if (input.declarationRichCard) return telegram(env, 'editMessageText', {
+      chat_id: message.chat.id, message_id: input.declarationCardId,
+      ...declarationCardPayload({ text: DECLARATION_START_TEXT, reply_markup: declarationKeyboard() })
+    });
     return showDeclarationStep(env, message.chat.id, userId, input, { text: DECLARATION_START_TEXT.split('\n\n').slice(1).join('\n\n'), reply_markup: declarationKeyboard() });
   }
   if (query.data === 'declaration:back:category') return promptDeclarationCategory(env, message.chat.id, userId, { ...state, stage: 'category' }, message);
@@ -5271,6 +5331,9 @@ async function handleCalculationCallback(env, query) {
     return;
   }
   if (query.data === 'calc:menu') {
+    if (declarationPilotAllowed(env, message.chat.id, userId) && await applicationsStub(env, userId)?.getAdminCardPilot()) {
+      return sendMenu(env, message.chat.id);
+    }
     await releaseTemporaryMessage(env, userId, message.message_id);
     await sendMenu(env, message.chat.id);
     return;
@@ -5797,18 +5860,18 @@ async function handleUpdate(env, update) {
   if (update.message?.chat?.type === 'private' &&
       declarationPilotAllowed(env, update.message.chat.id, update.message.from?.id)) {
     const text = update.message.text?.trim();
-    if (text === '/pilot' || text === '/pilot_off') return setAdminPilotMode(env, update.message.chat.id, text === '/pilot');
-    if (text === '/test_declaration') return openDeclarationPilot(env, update.message.chat.id);
-    if (text === '🧾 По декларации') return sendDeclarationStart(env, update.message.chat.id, update.message.from.id, { pilot: true });
-    if (text === '🏠 Главное меню') return sendMenu(env, update.message.chat.id);
-    if (text === '💼 Работа') {
+    if (text === '/pilot' || text === '/pilot_off') return acceptedPilotCommand(env, update.message, () => setAdminPilotMode(env, update.message.chat.id, text === '/pilot'));
+    if (text === '/test_declaration') return acceptedPilotCommand(env, update.message, () => openDeclarationPilot(env, update.message.chat.id));
+    if (text === '🧾 По декларации') return acceptedPilotCommand(env, update.message, () => sendDeclarationStart(env, update.message.chat.id, update.message.from.id, { pilot: true }));
+    if (text === '🏠 Главное меню') return acceptedPilotCommand(env, update.message, () => sendMenu(env, update.message.chat.id));
+    if (text === '💼 Работа') return acceptedPilotCommand(env, update.message, async () => {
       const chatId = update.message.chat.id;
       const rows = await workToolRows(env, chatId);
       if (!rows.length) return sendMenu(env, chatId);
       return sendMenu(env, chatId, '💼 Работа', {
         inline_keyboard: [...rows, [{ text: '🏠 Главное меню', callback_data: 'menu' }]]
       });
-    }
+    });
   }
   if (update.message && await handlePassportOcrMessage(env, update.message, telegram)) return;
   if (update.message && await handleContractMessage(env, update.message, telegram)) return;
@@ -5861,16 +5924,27 @@ async function handleUpdate(env, update) {
       await telegram(env, 'setChatMenuButton', {
         menu_button: { type: 'commands' }
       });
-      await sendMenu(env, update.message.chat.id, START_MENU_TEXT);
+      await acceptedPilotCommand(env, update.message, () => sendMenu(env, update.message.chat.id, START_MENU_TEXT));
       return;
     }
     if (command === '/menu' || command === '/help') {
-      await sendMenu(env, update.message.chat.id);
+      await acceptedPilotCommand(env, update.message, () => sendMenu(env, update.message.chat.id));
       return;
     }
     if (await handleDocumentVolumeReply(env, update.message)) return;
     if (await handleDateReply(env, update.message)) return;
-    if (await handleCustomsReply(env, update.message)) return;
+    if (declarationPilotAllowed(env, update.message.chat.id, update.message.from?.id) &&
+        await applicationsStub(env, update.message.chat.id)?.getAdminCardPilot()) {
+      const before = await getCustomsState(env, update.message.chat.id);
+      if (await handleCustomsReply(env, update.message)) {
+        const after = await getCustomsState(env, update.message.chat.id);
+        if (before?.stage && before.mode !== 'declaration' && after?.stage && before.stage !== after.stage &&
+            /^[0-9.,\s]+$/.test(update.message.text)) {
+          await deleteBotMessage(env, update.message.chat.id, update.message.message_id, 'Accepted customs input');
+        }
+        return;
+      }
+    } else if (await handleCustomsReply(env, update.message)) return;
     if (await handleDeclarationReply(env, update.message)) return;
     if (await handleCatalogWeightReply(env, update.message)) return;
     if (await handleOrganizationCatalogText(env, update.message)) return;
