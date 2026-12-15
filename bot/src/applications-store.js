@@ -303,6 +303,32 @@ export class ApplicationsStore extends DurableObject {
     return (await this.ctx.storage.get('message-flow-state')) || null;
   }
 
+  async getAdminCardPilot() {
+    return (await this.ctx.storage.get('admin-card-pilot')) === true;
+  }
+
+  async setAdminCardPilot(enabled) {
+    await this.ctx.storage.put('admin-card-pilot', enabled);
+  }
+
+  async getAdminPilotCard(messageId) {
+    if (!messageId) return null;
+    return (await this.ctx.storage.get(`admin-pilot-card:${messageId}`)) || null;
+  }
+
+  async saveAdminPilotCard(messageId, card) {
+    await this.ctx.storage.transaction(async tx => {
+      const key = `admin-pilot-card:${messageId}`;
+      const keys = ((await tx.get('admin-pilot-card-index')) || []).filter(item => item !== key);
+      if (card) {
+        await tx.put(key, card);
+        keys.push(key);
+      } else await tx.delete(key);
+      if (keys.length > 80) await tx.delete(keys.splice(0, keys.length - 80));
+      await tx.put('admin-pilot-card-index', keys);
+    });
+  }
+
   async setMessageFlowState(state) {
     await this.ctx.storage.put('message-flow-state', state);
     return state;
