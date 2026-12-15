@@ -4953,11 +4953,11 @@ async function promptDeclarationFtsName(env, chatId, userId, state, workingMessa
     const card = {
       sourceId: next.declarationSourceId,
       progress: next.declarationSourceId ? ['✓ Файл получен', '✓ Данные автомобиля распознаны'] : [],
-      text: next.vehicle.type === 'catalog' ? '✅ Автомобиль найден. Подтвердите наименование.' : '✅ Документ распознан. Сверьте наименование с ФТС.',
+      text: next.vehicle.type === 'catalog' ? 'Подтвердите наименование.' : 'Сверьте наименование с ФТС.',
       detailsTitle: 'Данные автомобиля',
       details: [
         next.vehicle.vin && `<b>VIN:</b> ${escapeHtml(next.vehicle.vin)}`,
-        text
+        text.slice(text.indexOf('\n')).trim()
       ].filter(Boolean).join('\n\n'),
       reply_markup: markup
     };
@@ -5973,10 +5973,10 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     try {
-      if (url.pathname === '/task' && request.method === 'GET') {
+      if (/^\/task(?:\/\d+)?\/?$/.test(url.pathname) && request.method === 'GET') {
         return new Response(taskPage, {headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer'}});
       }
-      if (url.pathname === '/api/task') {
+      if (/^\/api\/task\/?$/.test(url.pathname)) {
         const headers = {'Cache-Control':'private, no-store'};
         const user = await authenticateMiniApp(request, env);
         if (!user || !declarationPilotAllowed(env, user.id, user.id)) return new Response(null, {status:403, headers});
