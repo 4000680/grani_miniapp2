@@ -54,7 +54,7 @@ test('rich pilot updates the same message through payments and keeps the final c
   assert.equal(h.saved.length,1);
 });
 
-test('declaration card colors the FTS and confirmation actions and renders Back as a link', () => {
+test('declaration card uses one accent and folds navigation', () => {
   const { rich_message } = declarationCardPayload({
     text: 'Сверка с ФТС',
     reply_markup: { inline_keyboard: [[
@@ -64,7 +64,8 @@ test('declaration card colors the FTS and confirmation actions and renders Back 
     ]] }
   });
   assert.match(rich_message.html, /data="fts:check:fixture" style="primary"/);
-  assert.match(rich_message.html, /data="declaration:fts:confirm" style="success"/);
+  assert.doesNotMatch(rich_message.html, /style="success"/);
+  assert.match(rich_message.html, /declaration:fts:confirm.*<details><summary>Ещё<\/summary>/);
   assert.match(rich_message.html, /data="declaration:back:start" style="link"/);
 });
 test('declaration pilot reuses the work card, sends a forwardable result, then deletes the source', async () => {

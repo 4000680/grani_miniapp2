@@ -23,7 +23,7 @@ export async function withTask(env, chat, id, payload) {
     const step = taskStep(payload);
     await env.APPLICATIONS.getByName(String(chat)).recordTaskStep(id, step);
     const label = step.mode === 'active' ? step.title : step.mode === 'done' ? 'Открыть итог и этапы' : 'Ход расчёта';
-    const button = { text: label, web_app: { url: root + '?id=' + id } };
+    const button = { text: label, web_app: { url: root + '/' + id } };
     return {...payload, reply_markup:{inline_keyboard:[[button], ...(payload.reply_markup?.inline_keyboard || [])]}};
   } catch {
     return payload;

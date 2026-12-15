@@ -23,18 +23,21 @@ footer:not([hidden]){display:grid;grid-template-columns:1fr 1fr;gap:8px}button:f
 #note{color:var(--muted)}@keyframes enter{from{opacity:0;transform:translateY(7px)}}@keyframes pulse{50%{opacity:.42}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 </style>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script async src="https://telegram.org/js/telegram-web-app.js"></script>
 <header><div class="row"><div class="logo">Г</div><b>Грани</b><time>00:00</time></div>
 <h1>Расчёт по декларации</h1><div id="status" role="status">Открываю расчёт…</div></header>
 <select aria-label="Последние расчёты" hidden></select><main></main><p id="note" role="status"></p>
 <footer hidden><button id="copy">Скопировать</button><button id="share">Поделиться</button><button id="pdf">Скачать PDF</button><button id="again">Новый расчёт</button></footer>
 <button id="jump" hidden>К текущему ↓</button>
 <script>
-const $=q=>document.querySelector(q),tg=window.Telegram?.WebApp, id=new URLSearchParams(location.search).get('id');
+const $=q=>document.querySelector(q);
+let id=new URLSearchParams(location.search).get('id') || location.pathname.match(/^\/task\/(\d+)\/?$/)?.[1];
+const launchData=new URLSearchParams(location.hash.slice(1)).get('tgWebAppData');
+let tg=window.Telegram?.WebApp;
 tg?.ready();tg?.expand();
-const url='/api/task?id='+encodeURIComponent(id), headers={'X-Telegram-Init-Data':tg?.initData||''};
+const endpoint=()=>'/api/task?id='+encodeURIComponent(id), headers={'X-Telegram-Init-Data':launchData||tg?.initData||''};
 const note=$('#note'), main=$('main'), jump=$('#jump');
-let steps=[],offset=0,output='',timer;
+let retries=0,steps=[],offset=0,output='',timer;
 function clock(){
  let ms=0;
  steps.forEach((s,i)=>{if(s.mode==='active')ms+=Math.max(0,(steps[i+1]?.at??Date.now()+offset)-s.at)});
@@ -53,7 +56,7 @@ function draw(data){
  const select=$('select');
  if(select.length!==data.history.length){
  select.replaceChildren(...data.history.map(t=>new Option(new Date(t.at).toLocaleTimeString('ru-RU')+' · '+t.title,t.id,false,String(t.id)===id)));
- select.hidden=select.length<2;select.onchange=()=>location.search='?id='+select.value;
+ select.hidden=select.length<2;select.onchange=()=>{id=select.value;steps=[];retries=0;main.replaceChildren();$('footer').hidden=true;load()};
  }
  if(!changed)return;
  const opened=new Set([...main.querySelectorAll('[open]')].map(d=>d.dataset.at));
@@ -69,23 +72,31 @@ function draw(data){
 }
 async function load(){
  clearTimeout(timer);
- if(!headers['X-Telegram-Init-Data']){$('#status').textContent='Откройте расчёт из личного чата с ботом';return}
+ tg=window.Telegram?.WebApp;
+ headers['X-Telegram-Init-Data'] ||= tg?.initData||'';
+ if(!headers['X-Telegram-Init-Data']){
+   $('#status').textContent='Жду данные Telegram. Если окно не откроется, вернитесь к карточке в чате.';
+   timer=setTimeout(load,1500);return;
+ }
+ if(!id){$('#status').textContent='Откройте нужный расчёт из его карточки';return}
  if(document.hidden)return;
  try{
- const r=await fetch(url,{headers});
- if([403,404].includes(r.status)){main.replaceChildren();$('footer').hidden=true;$('select').hidden=true;$('#status').textContent='Расчёт недоступен или срок просмотра истёк';return}
+ const requested=id;const r=await fetch(endpoint(),{headers});if(requested!==id)return;
+ if(r.status===404 && retries++<2){timer=setTimeout(load,900);return}
+ if([403,404].includes(r.status)){main.replaceChildren();$('footer').hidden=true;$('select').hidden=true;$('#status').textContent=r.status===403?'Telegram не подтвердил доступ администратора. Откройте карточку из личного чата.':'Расчёт №'+id+' не найден в последних шести за сутки. Итог остался в чате.';return}
  if(!r.ok)throw Error();
  draw(await r.json());
  if(steps.at(-1).mode==='done')return;
  }catch{$('#status').textContent='Восстанавливаю связь…'}
  timer=setTimeout(load,steps.at(-1)?.mode==='active'?1200:4000);
 }
+window.addEventListener('load',()=>{tg=window.Telegram?.WebApp;tg?.ready();tg?.expand()});
 document.onvisibilitychange=load;setInterval(clock,1000);load();
 $('#copy').onclick=async()=>{try{await navigator.clipboard.writeText(output);note.textContent='Расчёт скопирован'}catch{note.textContent='Выделите текст итога для копирования'}};
 $('#share').onclick=async()=>{try{if(navigator.share)await navigator.share({text:output});else tg.openTelegramLink('https://t.me/share/url?url='+encodeURIComponent('https://grani-br.ru')+'&text='+encodeURIComponent(output))}catch(e){if(e.name!=='AbortError')note.textContent='Перешлите итог из чата'}};
 $('#again').onclick=async e=>{
  e.target.disabled=true;
- try{const r=await fetch(url+'&new=1',{method:'POST',headers});if(r.ok)tg.close();else note.textContent='Вернитесь в чат и нажмите «Новый расчёт»'}catch{note.textContent='Проверьте соединение'}finally{e.target.disabled=false}
+ try{const r=await fetch(endpoint()+'&new=1',{method:'POST',headers});if(r.ok)tg.close();else note.textContent='Вернитесь в чат и нажмите «Новый расчёт»'}catch{note.textContent='Проверьте соединение'}finally{e.target.disabled=false}
 };
 $('#pdf').onclick=exportPdf;
 function exportPdf(){
