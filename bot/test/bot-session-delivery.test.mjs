@@ -91,3 +91,34 @@ test('scan error context gives safe file facts and does not guess the document t
   assert.doesNotMatch(unknown, /confidential|СБКТС/);
   assert.match(vehicleFileContext(file, 'sbkts'), /СБКТС$/);
 });
+
+test('private PDF pilot edits a single task and keeps identity out of the task feed', async () => {
+  const { withTask } = await import('../src/task-feed.js');
+  const steps = [], edits = [];
+  const stub = {recordTaskStep: async (id, step) => steps.push({id, step}), getAdminCardPilot: async () => true};
+  const env = {ADMIN_ID:'7', APPLICATIONS:{getByName:()=>stub}};
+  const message = {from:{id:7}, chat:{type:'private', id:7}};
+  const context = vm.createContext({
+    withTask, applicationsStub:()=>stub, declarationPilotAllowed:()=>true,
+    telegram:async (_, method, data)=>edits.push({method,data}),
+    escapeHtml:x=>x, declarationSignatureText:()=> 'Подпись проверена',
+    offerFtsCheck:async (_, msg, vehicle, send)=>send(env, 'editMessageReplyMarkup', {
+      reply_markup:{inline_keyboard:[[{text:'ФТС',callback_data:'fts:check:1'}], ...msg.reply_markup.inline_keyboard]}
+    })
+  });
+  vm.runInContext(section(worker,'async function documentPilot(', 'async function finishDocumentCalculation('),context);
+  assert.equal(await context.documentPilot(env,message,null),true);
+  assert.equal(await context.documentPilot(env,message,{mode:'declaration'}),false);
+  await context.documentProgress(env,7,21,'Читаю данные из PDF…');
+  await context.documentResultCard(env,message,{message_id:21},{surname:'Тест',vin:'VIN123',signatureCheck:{}},
+    '✅ <b>СБКТС распознан</b>\n\nПени', {inline_keyboard:[]},{text:'Договор',callback_data:'contract:open'});
+  assert.deepEqual(steps.map(x=>[x.id,x.step.mode]),[[21,'active'],[21,'done']]);
+  assert.doesNotMatch(steps[1].step.body,/VIN123/);
+  assert.deepEqual(edits.map(x=>[x.method,x.data.message_id]),[['editMessageText',21],['editMessageText',21]]);
+  assert.match(edits[1].data.text,/Тест \/ VIN123.*\n\nПодпись проверена/);
+  const items = edits[1].data.reply_markup.inline_keyboard.flat();
+  assert.ok(items.some(x=>x.copy_text?.text==='Тест / VIN123'));
+  assert.ok(items.some(x=>x.web_app?.url.endsWith('/task/21')));
+  assert.ok(items.some(x=>x.callback_data==='contract:open'));
+  assert.ok(items.some(x=>x.callback_data==='fts:check:1'));
+});

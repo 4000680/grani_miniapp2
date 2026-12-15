@@ -52,6 +52,8 @@ function draw(data){
  const changed=JSON.stringify(steps)!==JSON.stringify(data.steps);
  steps=data.steps;
  const last=steps.at(-1);
+ $('h1').textContent=last.documentTask?'Расчёт утильсбора':'Расчёт по декларации';
+ $('#again').hidden=!!last.documentTask;
  $('#status').textContent=({active:'В работе',wait:'Ожидаю действия в чате',done:'Готово',error:'Требуется внимание'})[last.mode]+' · '+last.title;
  const select=$('select');
  if(select.length!==data.history.length){
@@ -103,7 +105,7 @@ function exportPdf(){
  const canvas=document.createElement('canvas'), ctx=canvas.getContext('2d');
  canvas.width=1240;canvas.height=1754;
  const pages=[];
- function start(){ctx.fillStyle='white';ctx.fillRect(0,0,1240,1754);ctx.fillStyle='#174e91';ctx.font='bold 38px sans-serif';ctx.fillText('Грани   /   Расчёт по декларации',80,105);ctx.fillStyle='#151924';ctx.font='29px sans-serif'}
+ function start(){ctx.fillStyle='white';ctx.fillRect(0,0,1240,1754);ctx.fillStyle='#174e91';ctx.font='bold 38px sans-serif';ctx.fillText('Грани   /   '+$('h1').textContent,80,105);ctx.fillStyle='#151924';ctx.font='29px sans-serif'}
  function save(){pages.push(atob(canvas.toDataURL('image/jpeg',.94).split(',')[1]))}
  start();let y=185;
  function line(t){if(y>1660){save();start();y=185}ctx.fillText(t,80,y);y+=43}

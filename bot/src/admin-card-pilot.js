@@ -15,18 +15,30 @@ function brandedMenu(markup) {
   const button = (id, text) => renderButton({ ...byId.get(id), text }, null, id === 'menu:util');
   const row = (...items) => '<tg-button-row>' + items.join('') + '</tg-button-row>';
   const html = [
-    '<p><b>ГРАНИ</b><br>Таможенное оформление автомобилей</p>',
+    '<p><b>🟢 ГРАНИ</b><br>Таможенное оформление автомобилей</p>',
     '<p><b>Для расчёта</b> отправьте СБКТС или выписку ЭПТС в PDF.<br><b>Для поиска по СЭП</b> напишите марку, модель и год выпуска.</p>',
-    row(button('menu:util', 'Рассчитать утильсбор')),
-    row(button('menu:declaration', 'По декларации'), button('customs:start', 'Таможня')),
-    row(button('menu:services', 'Документы'), work ? button('menu:work', 'Работа') : ''),
-    row(button('app', 'Открыть приложение')),
-    '<details><summary>Дополнительно</summary>',
-    row(button('info:contact', 'Поддержка')),
-    row(button('info:donate', 'Поддержать проект')),
-    '</details>'
+    row(button('menu:util', '🛞 Рассчитать утильсбор')),
+    row(button('menu:declaration', '🧾 По декларации'), button('customs:start', '🚗 Таможня')),
+    row(button('menu:services', '📂 Документы'), work ? button('menu:work', '💼 Работа') : ''),
+    row(button('app', '📲 Открыть приложение')),
+    row(button('info:contact', '☎️ Поддержка'), button('info:donate', '❤️ Донат'))
   ].join('');
   return { rich_message: { html }, reply_markup: { inline_keyboard: [] } };
+}
+
+function documentCard(html, markup) {
+  const [title, ...lines] = html.split('\n');
+  if (!/^✅ (СБКТС распознан|Выписка ЭПТС распознана)/.test(plain(title))) return null;
+  const buttons = markup.inline_keyboard;
+  const copy = buttons.flat().find(b => b.copy_text && b.text === '⧉');
+  const body = lines.map(line => {
+    if (copy && plain(line) === copy.copy_text.text) return line + ' ' + renderButton(copy);
+    return line;
+  }).join('\n').trim().split(/\n\s*\n/).map(x => '<p>' + x.replaceAll('\n', '<br>') + '</p>').join('');
+  const actions = buttons.filter(row => row.length && !row.includes(copy)).map(row =>
+    '<tg-button-row>' + row.map(b => renderButton(b)).join('') + '</tg-button-row>').join('');
+  return { rich_message: { html: '<details><summary>' + title + '</summary>' + body + actions + '</details>' },
+    reply_markup: { inline_keyboard: [] } };
 }
 
 export async function sendAdminPilotCard(env, send, method, data, options, store, mainMenu = false) {
@@ -50,7 +62,7 @@ export async function sendAdminPilotCard(env, send, method, data, options, store
   try {
     const { text: _text, parse_mode: _mode, disable_web_page_preview: _preview, link_preview_options: _links, ...rest } = data;
     result = await send(env, method === 'sendMessage' ? 'sendRichMessage' : 'editMessageText',
-      { ...rest, ...((mainMenu && brandedMenu(markup)) || declarationCardPayload(payload)) }, options);
+      { ...rest, ...((mainMenu && brandedMenu(markup)) || (fold && documentCard(html, markup)) || declarationCardPayload(payload)) }, options);
   } catch (error) {
     if (error.telegramCode && error.telegramCode !== 400) throw error;
     if (/message is not modified/i.test(error.message)) throw error;
