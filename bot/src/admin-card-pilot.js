@@ -33,12 +33,13 @@ function documentCard(html, markup) {
   const copy = buttons.flat().find(b => b.copy_text && b.text === '⧉');
   const identityIndex = copy ? lines.findIndex(line => plain(line) === copy.copy_text.text) : -1;
   const identity = identityIndex >= 0 ? '<p>' + lines.splice(identityIndex, 1)[0] + ' ' + renderButton(copy) + '</p>' : '';
-  const body = lines.join('\n').trim().split(/\n\s*\n/).filter(Boolean)
-    .map(x => '<p>' + x.replaceAll('\n', '<br>') + '</p>').join('');
+  // Telegram iOS can render later paragraphs outside a collapsed rich quote.
+  // Keep the entire calculation in one paragraph, with line breaks only.
+  const body = lines.join('\n').trim().replace(/\n\s*\n/g, '\n').replaceAll('\n', '<br>');
   const actions = buttons.map(row => row.filter(b => identityIndex < 0 || b !== copy)).filter(row => row.length).map(row =>
     '<tg-button-row>' + row.map(b => renderButton(b)).join('') + '</tg-button-row>').join('');
   return { rich_message: { html: '<p>' + title + '</p>' + identity +
-      (body ? '<blockquote expandable>' + body + '</blockquote>' : '') + actions },
+      (body ? '<blockquote expandable><p>' + body + '</p></blockquote>' : '') + actions },
     reply_markup: { inline_keyboard: [] } };
 }
 
