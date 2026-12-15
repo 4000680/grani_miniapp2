@@ -776,13 +776,14 @@ function sbktsScanNotice() {
   return ['⚠️ Данные распознаны по скану. Сверьте их с оригиналом перед оплатой.'];
 }
 
-async function separateDocumentSignature(env, message, status, vehicle) {
+async function separateDocumentSignature(env, message, status, vehicle, keepCard = false) {
   const chatId = message.chat.id;
   const userId = message.from?.id || chatId;
   const text = vehicle.signatureCheck ? signatureStatusText(vehicle.signatureCheck)
     : vehicle.aiPdf ? 'ЭП: проверку подписи при резервном распознавании не удалось завершить.'
       : 'ЭП: для проверки нужен исходный подписанный электронный PDF.';
   await telegram(env, 'sendMessage', { chat_id: chatId, text });
+  if (keepCard) return status;
   const next = await telegram(env, 'sendMessage', { chat_id: chatId, text: '📄 Готовлю результат…' });
   await releaseTemporaryMessage(env, userId, status.message_id).catch(() => null);
   await deleteBotMessage(env, chatId, status.message_id);
@@ -3668,8 +3669,12 @@ async function handleCatalogCallback(env, query) {
     hybridType: electric ? 'электромобиль / последовательный гибрид' : 'ДВС / параллельный гибрид'
   };
   if (declarationFlow) {
+    if (state.declarationCardId && state.declarationCardId !== message.message_id) {
+      await deleteBotMessage(env, message.chat.id, state.declarationCardId);
+    }
     await promptDeclarationCategory(env, message.chat.id, query.from?.id || message.chat.id, {
       ...state,
+      ...(state.declarationCardId ? { declarationCardId: message.message_id, declarationSourceId: null } : {}),
       vehicle,
       categoryBack: `catalog:back:variants:${candidate.rowIndex}`
     }, message);
@@ -3792,8 +3797,9 @@ async function handleDocumentVolumeReply(env, message) {
   const ccm = parseDocumentEngineVolume(message.text);
   if (ccm === null) {
     await cleanupTemporaryMessages(env, userId, message.chat.id);
-    const sent = await telegram(env, 'sendMessage', { chat_id: message.chat.id,
-      text: documentVolumePrompt(state.vehicle, true), parse_mode: 'HTML', reply_markup: documentUploadKeyboard() });
+    const prompt = { text: documentVolumePrompt(state.vehicle, true), parse_mode: 'HTML', reply_markup: documentUploadKeyboard() };
+    const sent = state.declarationCardId ? await showDeclarationStep(env, message.chat.id, userId, state, prompt)
+      : await telegram(env, 'sendMessage', { chat_id: message.chat.id, ...prompt });
     await trackTemporaryMessage(env, userId, sent.message_id);
     return true;
   }
@@ -3802,21 +3808,25 @@ async function handleDocumentVolumeReply(env, message) {
   const util = calculateUtil(vehicle);
   const deadline = vehicle.issueDate ? addWorkingDays(vehicle.issueDate, 5) : null;
   await cleanupTemporaryMessages(env, userId, message.chat.id);
-  const status = await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: '📄 Рассчитываю с указанным объёмом…' });
+  const prompt = { text: '📄 Рассчитываю с указанным объёмом…' };
+  const status = state.declarationCardId ? await showDeclarationStep(env, message.chat.id, userId, state, prompt)
+    : await telegram(env, 'sendMessage', { chat_id: message.chat.id, ...prompt });
   await trackTemporaryMessage(env, userId, status.message_id);
-  await clearCustomsState(env, userId);
+  if (!state.declarationCardId) await clearCustomsState(env, userId);
   await finishDocumentCalculation(env, { ...message, message_id: state.sourceMessageId || message.message_id }, status, state, vehicle, util, deadline);
   return true;
 }
 
 async function finishDocumentCalculation(env, message, status, declarationState, vehicle, util, deadline) {
   const userId = message.from?.id || message.chat.id;
+  if (declarationState?.declarationCardId &&
+      !await isCurrentDeclarationDocument(env, userId, declarationState)) return;
   if (env.ANALYTICS_DB) {
     try { await createDocumentTask(1000).run('запись статистики документа', () => recordDocumentType(env.ANALYTICS_DB, message.from?.id, vehicle.type === 'sbkts' ? 'sbkts' : 'epts')); }
     catch (error) { console.error('Analytics document tracking failed', error); }
   }
   if (vehicle.signatureCheck || vehicle.signatureUnavailable) {
-    status = await separateDocumentSignature(env, message, status, vehicle);
+    status = await separateDocumentSignature(env, message, status, vehicle, Boolean(declarationState?.declarationCardId));
   }
   if (declarationState?.mode === 'declaration') {
     if (util.length > 1) {
@@ -3852,7 +3862,7 @@ async function resolveDocumentClarification(env, message, status, declarationSta
   if (controlled.code === 'ENGINE_VOLUME_NOT_DETECTED' && controlled.details?.vehicle?.type === 'sbkts') {
     const vehicle = { ...controlled.details.vehicle };
     if (vehicle.signatureCheck || vehicle.signatureUnavailable) {
-      status = await separateDocumentSignature(env, message, status, vehicle);
+      status = await separateDocumentSignature(env, message, status, vehicle, Boolean(declarationState?.declarationCardId));
       delete vehicle.signatureCheck;
       delete vehicle.signatureUnavailable;
     }
@@ -3871,7 +3881,7 @@ async function resolveDocumentClarification(env, message, status, declarationSta
   if (controlled.code === 'CARGO_TYPE_REQUIRED' && controlled.details?.vehicle && controlled.details?.candidates?.length) {
     const vehicle = { ...controlled.details.vehicle };
     if (vehicle.signatureCheck || vehicle.signatureUnavailable) {
-      status = await separateDocumentSignature(env, message, status, vehicle);
+      status = await separateDocumentSignature(env, message, status, vehicle, Boolean(declarationState?.declarationCardId));
       delete vehicle.signatureCheck;
       delete vehicle.signatureUnavailable;
     }
@@ -3900,7 +3910,16 @@ async function offerSbktsScan(env, message, status = null) {
   const store = applicationsStub(env, userId);
   const media = sbktsScanMedia(message);
   if (!store || !media || !await canUseSbktsScan(env, userId)) return false;
-  const card = status || await telegram(env, 'sendMessage', { chat_id: userId, text: '📄 Получен скан.' });
+  let card = status;
+  if (!card) {
+    const state = await getCustomsState(env, userId);
+    if (state?.declarationCardId) {
+      const pending = { mode: 'declaration', stage: 'reading-document',
+        declarationCardId: state.declarationCardId, declarationSourceId: message.message_id };
+      await setCustomsState(env, userId, pending);
+      card = await showDeclarationStep(env, userId, userId, pending, { text: '📄 Получен скан.' });
+    } else card = await telegram(env, 'sendMessage', { chat_id: userId, text: '📄 Получен скан.' });
+  }
   await store.saveSbktsScanOffer({ media, promptId: card.message_id, sourceId: message.message_id });
   const keyboard = documentErrorKeyboard();
   keyboard.inline_keyboard.unshift([{ text: '🔎 Проверить скан', callback_data: 'scan:sbkts' }]);
@@ -3925,6 +3944,10 @@ async function handleSbktsScan(env, query) {
 
 async function runSbktsScan(env, message, card, offer, declarationState, budget = 26500) {
   const userId = message.from.id;
+  if (declarationState?.declarationCardId && card.message_id === declarationState.declarationCardId) {
+    declarationState = { ...declarationState, declarationSourceId: message.message_id };
+    if (!await isCurrentDeclarationDocument(env, userId, declarationState)) return;
+  }
   await telegram(env, 'editMessageText', {
     chat_id: userId, message_id: card.message_id, text: '🔎 Распознаю СБКТС по скану…',
     reply_markup: { inline_keyboard: [] }
@@ -4002,10 +4025,19 @@ async function handleDocument(env, message) {
     return;
   }
   const userId = message.from?.id || message.chat.id;
-  const declarationState = await getCustomsState(env, userId);
+  let declarationState = await getCustomsState(env, userId);
+  if (declarationState?.declarationCardId) {
+    declarationState = { mode: 'declaration', stage: 'reading-document',
+      declarationCardId: declarationState.declarationCardId, declarationSourceId: message.message_id };
+    await setCustomsState(env, userId, declarationState);
+  }
   await cleanupTemporaryMessages(env, userId, message.chat.id);
   await telegram(env, 'sendChatAction', { chat_id: message.chat.id, action: 'typing' });
-  let status = await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: declarationState?.mode === 'declaration' ? '📄 Читаю документ для расчёта по декларации…' : '📄 Читаю документ и рассчитываю утильсбор…' });
+  const prompt = {
+    text: declarationState?.mode === 'declaration' ? '📄 Читаю документ для расчёта по декларации…' : '📄 Читаю документ и рассчитываю утильсбор…'
+  };
+  let status = declarationState?.declarationCardId ? await showDeclarationStep(env, message.chat.id, userId, declarationState, prompt)
+    : await telegram(env, 'sendMessage', { chat_id: message.chat.id, ...prompt });
   let fallback = null;
   const media = env.OPENAI_API_KEY ? sbktsScanMedia(message) : null;
   if (media && message.chat.type === 'private' && message.from?.id === message.chat.id &&
@@ -4015,7 +4047,9 @@ async function handleDocument(env, message) {
       userId, sourceId: message.message_id, promptId: status.message_id, media, declarationState
     }).catch(() => null);
     if (armed === false) {
-      await telegram(env, 'deleteMessage', { chat_id: userId, message_id: status.message_id }).catch(() => {});
+      if (!declarationState?.declarationCardId) {
+        await telegram(env, 'deleteMessage', { chat_id: userId, message_id: status.message_id }).catch(() => {});
+      }
       return;
     }
     if (armed) fallback = job;
@@ -4047,12 +4081,14 @@ async function handleDocument(env, message) {
       const stillPending = await fallback.settleSbktsFallback(retryReading);
       if (retryReading || !stillPending) return;
     }
+    if (declarationState?.declarationCardId &&
+        !await isCurrentDeclarationDocument(env, userId, declarationState)) return;
     if (await resolveDocumentClarification(env, message, status, declarationState, controlled)) return;
     if (!isVehicleDocumentInputIssue(controlled.code)) {
       await reportBotIncident(env, { section: 'document', userId, code: error.code === 'DOCUMENT_TIMEOUT' ? 'DOCUMENT_TIMEOUT' : 'DOCUMENT_ERROR', stage: error.documentStage, attachment: document, documentType: controlled.details?.vehicle?.type });
     }
     if (controlled.details?.signatureCheck) {
-      status = await separateDocumentSignature(env, message, status, controlled.details);
+      status = await separateDocumentSignature(env, message, status, controlled.details, Boolean(declarationState?.declarationCardId));
     }
     console.error('document_processing_error', JSON.stringify({
       documentType: 'sbkts-or-epts',
@@ -4060,6 +4096,11 @@ async function handleDocument(env, message) {
       stage: error.documentStage || null,
       message: controlled.message
     }));
+    if (declarationState?.declarationCardId) {
+      await setCustomsState(env, userId, {
+        mode: 'declaration', stage: 'input', declarationCardId: declarationState.declarationCardId
+      });
+    }
     await telegram(env, 'editMessageText', {
       chat_id: message.chat.id,
       message_id: status.message_id,
@@ -4527,6 +4568,72 @@ function declarationKeyboard(rows = [], back = 'declaration:back:start') {
   };
 }
 
+function declarationPilotAllowed(env, chatId, userId) {
+  const adminId = String(env.ADMIN_ID || env.ADMIN_TELEGRAM_ID || '');
+  return Boolean(adminId && String(chatId) === adminId && String(userId) === adminId);
+}
+
+async function isCurrentDeclarationDocument(env, userId, state) {
+  const active = await getCustomsState(env, userId);
+  return active?.declarationCardId === state.declarationCardId &&
+    active.declarationSourceId === state.declarationSourceId;
+}
+
+async function openDeclarationPilot(env, chatId) {
+  await closePassportOcrTest(env, chatId);
+  if (env.CONTRACT_SERVICE_TOKEN) await closeContractDraft(env, chatId, telegram);
+  await closeBlueInkPrompt(env, chatId);
+  await clearServiceSession(env, chatId);
+  await clearSupportSession(env, chatId);
+  if (env.MINI_APP_URL) await telegram(env, 'setChatMenuButton', {
+    chat_id: chatId, menu_button: { type: 'web_app', text: 'Мини-приложение', web_app: { url: env.MINI_APP_URL } }
+  });
+  await telegram(env, 'sendMessage', {
+    chat_id: chatId, text: 'Пилот расчёта по декларации. После готового результата бот уберёт исходный файл из этого чата.',
+    reply_markup: {
+      keyboard: [[{ text: '🏠 Главное меню' }, { text: '🧾 По декларации' }]],
+      resize_keyboard: true, one_time_keyboard: true
+    }
+  });
+  return sendDeclarationStart(env, chatId, chatId, { pilot: true });
+}
+
+async function showDeclarationStep(env, chatId, userId, state, payload) {
+  if (!state?.declarationCardId) return telegram(env, 'sendMessage', { chat_id: chatId, ...payload });
+  const card = { chat_id: chatId, ...payload, parse_mode: 'HTML' };
+  card.text = '🧾 <b>Расчёт по декларации</b>\n\n' + card.text;
+  try {
+    await telegram(env, 'editMessageText', {
+      ...card, message_id: state.declarationCardId, reply_markup: card.reply_markup || { inline_keyboard: [] }
+    });
+  } catch (error) {
+    if (!/message is not modified/i.test(error.message)) throw error;
+  }
+  return { message_id: state.declarationCardId, from: { is_bot: true }, chat: { id: chatId } };
+}
+
+function declarationResultMessage(state, payment, resultText) {
+  const reply_markup = declarationResultKeyboard(payment.calculationYear < 2027);
+  if (!state.declarationCardId && !state.declarationPilotResult) return { text: resultText, parse_mode: 'HTML', reply_markup };
+  const plainText = resultText.replace(/<[^>]+>/g, '').replace(/&(?:lt|gt|amp);/g, entity =>
+    ({ '&lt;': '<', '&gt;': '>', '&amp;': '&' })[entity]);
+  const shortText = [
+    'Расчёт по декларации', state.vehicle.vin ? `VIN: ${state.vehicle.vin}` : null,
+    ...payment.util.map(item => `${ageLabel(item.age)} · Итого к оплате: ${formatMoney(item.total)}`)
+  ].filter(Boolean).join('\n');
+  const fullCopy = plainText.length <= 256;
+  reply_markup.inline_keyboard.unshift([
+    { text: fullCopy ? '📋 Скопировать расчёт' : '📋 Скопировать итог', copy_text: { text: fullCopy ? plainText : shortText } }
+  ]);
+  const total = payment.util.length === 1 ? formatMoney(payment.util[0].total) : null;
+  const summary = total ? `✅ <b>Расчёт по декларации · ${total}</b>` : '✅ <b>Расчёт по декларации готов</b>';
+  // Telegram keeps all quoted details in the forwarded message.
+  return {
+    text: `${summary}\n\n<blockquote expandable>Подробности · ставки ${payment.calculationYear} года\n${resultText.slice(resultText.indexOf('\n') + 1).trimStart()}</blockquote>`,
+    parse_mode: 'HTML', reply_markup
+  };
+}
+
 function declarationCountryKeyboard() {
   return declarationKeyboard([
     [{ text: '🇰🇬 Киргизия', callback_data: 'declaration:country:KG' }],
@@ -4652,14 +4759,20 @@ function declarationResultText(state, payment) {
   return lines.join('\n');
 }
 
-async function sendDeclarationStart(env, chatId, userId = chatId) {
+async function sendDeclarationStart(env, chatId, userId = chatId, { pilot = false } = {}) {
+  const previous = pilot ? await getCustomsState(env, userId) : null;
   await cleanupTemporaryMessages(env, userId, chatId);
   await setCustomsState(env, userId, { mode: 'declaration', stage: 'input' });
   const sent = await telegram(env, 'sendMessage', {
     chat_id: chatId,
     text: DECLARATION_START_TEXT,
-    parse_mode: 'HTML'
+    parse_mode: 'HTML',
+    ...(pilot ? { reply_markup: declarationKeyboard() } : {})
   });
+  if (pilot) {
+    await setCustomsState(env, userId, { mode: 'declaration', stage: 'input', declarationCardId: sent.message_id });
+    if (previous?.declarationCardId) await deleteBotMessage(env, chatId, previous.declarationCardId);
+  }
   await trackTemporaryMessage(env, userId, sent.message_id);
   return sent;
 }
@@ -4675,7 +4788,9 @@ async function promptDeclarationCategory(env, chatId, userId, state, workingMess
     'Укажите категорию автомобиля для расчёта по декларации:'
   ].join('\n');
   const reply_markup = declarationCategoryKeyboard(next.categoryBack, next.vehicle);
-  if (workingMessage?.from?.is_bot) {
+  if (next.declarationCardId) {
+    await showDeclarationStep(env, chatId, userId, next, { text, reply_markup });
+  } else if (workingMessage?.from?.is_bot) {
     await telegram(env, 'editMessageText', { chat_id: chatId, message_id: workingMessage.message_id, text, parse_mode: 'HTML', reply_markup });
     await trackTemporaryMessage(env, userId, workingMessage.message_id);
   } else {
@@ -4712,7 +4827,9 @@ async function promptDeclarationFtsName(env, chatId, userId, state, workingMessa
     '<i>Для таможенного органа наименование должно совпадать один в один.</i>'
   ].join('\n');
   let ftsPromptMessage;
-  if (workingMessage?.from?.is_bot) {
+  if (next.declarationCardId) {
+    ftsPromptMessage = await showDeclarationStep(env, chatId, userId, next, { text, reply_markup });
+  } else if (workingMessage?.from?.is_bot) {
     await telegram(env, 'editMessageText', { chat_id: chatId, message_id: workingMessage.message_id, text, parse_mode: 'HTML', reply_markup });
     await trackTemporaryMessage(env, userId, workingMessage.message_id);
     ftsPromptMessage = workingMessage;
@@ -4721,10 +4838,15 @@ async function promptDeclarationFtsName(env, chatId, userId, state, workingMessa
     await trackTemporaryMessage(env, userId, sent.message_id);
     ftsPromptMessage = sent;
   }
-  if (next.vehicle.vin) await sendDeclarationVin(env, chatId, next.vehicle, confirmationKeyboard);
+  const vinMessage = next.vehicle.vin ? await sendDeclarationVin(env, chatId, next.vehicle, confirmationKeyboard) : null;
+  if (next.declarationCardId && vinMessage) {
+    await setCustomsState(env, userId, { ...next, declarationVinMessageId: vinMessage.message_id });
+  }
+  const ftsOnVin = next.declarationCardId && vinMessage;
   if (env.APPLICATIONS) await offerFtsCheck(env, {
     from: { id: userId }, chat: { id: chatId, type: Number(chatId) > 0 ? 'private' : 'group' },
-    message_id: ftsPromptMessage.message_id, reply_markup
+    message_id: ftsOnVin ? vinMessage.message_id : ftsPromptMessage.message_id,
+    reply_markup: ftsOnVin ? confirmationKeyboard : reply_markup
   }, next.vehicle, telegram, { declaration: true, ...(next.contractButton ? { contractButton: next.contractButton } : {}) }).catch(() => console.error('Declaration FTS button could not be attached'));
 }
 
@@ -4739,7 +4861,7 @@ async function continueDeclarationAfterDocument(env, chatId, userId, state, vehi
   };
   // Убираем техническое сообщение обработки, чтобы VIN был отдельным
   // последним сообщением после карточки с данными автомобиля.
-  if (workingMessage?.from?.is_bot) await discardWorkingCard(env, workingMessage, userId);
+  if (!state.declarationCardId && workingMessage?.from?.is_bot) await discardWorkingCard(env, workingMessage, userId);
   await promptDeclarationFtsName(env, chatId, userId, declaration);
 }
 
@@ -4747,12 +4869,22 @@ async function finishDeclarationPayment(env, chatId, userId, complete) {
   const payment = calculateDeclarationPayment(complete);
   complete.calculationYear = payment.calculationYear;
   const resultText = declarationResultText(complete, payment);
-  await setCustomsState(env, userId, { ...complete, stage: 'result' });
-  await telegram(env, 'sendMessage', { chat_id: chatId, text: resultText, parse_mode: 'HTML', reply_markup: declarationResultKeyboard(payment.calculationYear < 2027) });
+  const sent = await telegram(env, 'sendMessage', { chat_id: chatId, ...declarationResultMessage(complete, payment, resultText) });
+  const resultState = { ...complete, stage: 'result' };
+  if (complete.declarationCardId) Object.assign(resultState, {
+    declarationCardId: null, declarationSourceId: null, declarationPilotResult: true, declarationResultId: sent.message_id
+  });
+  await setCustomsState(env, userId, resultState);
   await saveApplication(env, userId, {
     ...applicationFromVehicle(complete.vehicle, payment.util.map(item => ({ age: item.age, personal: item.amount, commercial: item.amount }))),
     source: 'Расчёт по декларации', calculationType: 'declaration'
   }, resultText, 'HTML');
+  if (complete.declarationCardId) {
+    await discardWorkingCard(env, { from: { is_bot: true }, chat: { id: chatId }, message_id: complete.declarationCardId }, userId);
+    if (declarationPilotAllowed(env, chatId, userId) && complete.declarationSourceId) {
+      await deleteBotMessage(env, chatId, complete.declarationSourceId, 'Declaration source cleanup');
+    }
+  }
 }
 
 async function handleDeclarationReply(env, message) {
@@ -4760,19 +4892,22 @@ async function handleDeclarationReply(env, message) {
   const state = await getCustomsState(env, userId);
   if (state?.mode !== 'declaration') return false;
   if (state.stage === 'input') return false;
+  if (state.stage === 'reading-document') return true;
+  const sendStep = payload => state.declarationCardId ? showDeclarationStep(env, message.chat.id, userId, state, payload)
+    : telegram(env, 'sendMessage', { chat_id: message.chat.id, ...payload });
   if (state.stage === 'fts-name' || state.stage === 'price-choice') {
     const found = findDeclarationPrice(message.text);
     if (found.exact) {
       const documentName = [state.vehicle?.brand, state.vehicle?.model].filter(Boolean).join(' ');
       const nameClarificationRequired = Boolean(documentName && findDeclarationPrice(documentName).exact?.name !== found.exact.name);
       await setCustomsState(env, userId, { ...state, stage: 'country', ftsName: message.text.trim(), ftsNameSource: message.declarationNameSource || 'fts', priceName: found.exact.name, priceRub: found.exact.price, nameClarificationRequired });
-      const sent = await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: `✅ <b>${nameClarificationRequired ? 'Наименование найдено в перечне; требуется уточнение документа' : 'Точное совпадение найдено'}</b>\n\n<b>Наименование:</b> ${escapeHtml(found.exact.name)}\n<b>Стоимость:</b> ${formatMoney(found.exact.price, true)}\n\n${nameClarificationRequired ? DECLARATION_NAME_WARNING + '\n\n' : ''}Выберите страну, в которой выдана декларация:`, parse_mode: 'HTML', reply_markup: declarationCountryKeyboard() });
+      const sent = await sendStep({ text: `✅ <b>${nameClarificationRequired ? 'Наименование найдено в перечне; требуется уточнение документа' : 'Точное совпадение найдено'}</b>\n\n<b>Наименование:</b> ${escapeHtml(found.exact.name)}\n<b>Стоимость:</b> ${formatMoney(found.exact.price, true)}\n\n${nameClarificationRequired ? DECLARATION_NAME_WARNING + '\n\n' : ''}Выберите страну, в которой выдана декларация:`, parse_mode: 'HTML', reply_markup: declarationCountryKeyboard() });
       await trackTemporaryMessage(env, userId, sent.message_id);
       return true;
     }
     const next = { ...state, stage: 'price-choice', ftsName: message.text.trim(), ftsNameSource: message.declarationNameSource || 'fts', closest: found.closest, nameClarificationRequired: true };
     await setCustomsState(env, userId, next);
-    const sent = await telegram(env, 'sendMessage', { chat_id: message.chat.id, ...declarationPriceChoices(next) });
+    const sent = await sendStep(declarationPriceChoices(next));
     await trackTemporaryMessage(env, userId, sent.message_id);
     return true;
   }
@@ -4780,7 +4915,7 @@ async function handleDeclarationReply(env, message) {
     // Only foreign paid amounts may be zero; vehicle prices stay positive.
     const amount = /^0+(?:[.,]0+)?$/.test(String(message.text ?? '').replace(/\s/g, '')) ? 0 : parseCurrencyAmount(message.text);
     if (amount === null || !Number.isFinite(amount) || amount < 0) {
-      await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: 'Укажите сумму числом, например: <b>125000,50</b>. Если платёж не уплачивался, укажите <b>0</b>.', parse_mode: 'HTML', reply_markup: declarationPaidKeyboard(state.country) });
+      await sendStep({ text: 'Укажите сумму числом, например: <b>125000,50</b>. Если платёж не уплачивался, укажите <b>0</b>.', parse_mode: 'HTML', reply_markup: declarationPaidKeyboard(state.country) });
       return true;
     }
     const country = DECLARATION_COUNTRIES[state.country];
@@ -4789,14 +4924,14 @@ async function handleDeclarationReply(env, message) {
       const rub = amount === 0 ? 0 : convertCurrencyToRub(amount, currencyRate);
       if (state.stage === 'paid-duty') {
         await setCustomsState(env, userId, { ...state, stage: 'paid-vat', paidDuty: amount, paidDutyRub: rub, currencyRate, localAssembly: null });
-        const sent = await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: `Пошлина принята: <b>${formatCurrencyAmount(amount, country.currency)}</b>.\n\nТеперь укажите уплаченный НДС по коду <b>50-10</b> как указано в декларации.`, parse_mode: 'HTML', reply_markup: declarationPaidKeyboard(state.country) });
+        const sent = await sendStep({ text: `Пошлина принята: <b>${formatCurrencyAmount(amount, country.currency)}</b>.\n\nТеперь укажите уплаченный НДС по коду <b>50-10</b> как указано в декларации.`, parse_mode: 'HTML', reply_markup: declarationPaidKeyboard(state.country) });
         await trackTemporaryMessage(env, userId, sent.message_id);
         return true;
       }
       await finishDeclarationPayment(env, message.chat.id, userId, { ...state, paidVat: amount, paidVatRub: rub, currencyRate, localAssembly: null });
       return true;
     } catch (error) {
-      await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: `Не удалось выполнить расчёт: ${escapeHtml(error.message || error)}.`, parse_mode: 'HTML', reply_markup: declarationPaidKeyboard(state.country) });
+      await sendStep({ text: `Не удалось выполнить расчёт: ${escapeHtml(error.message || error)}.`, parse_mode: 'HTML', reply_markup: declarationPaidKeyboard(state.country) });
       return true;
     }
   }
@@ -4808,7 +4943,9 @@ async function handleDeclarationCallback(env, query) {
   const userId = query.from?.id || message.chat.id;
   const state = await getCustomsState(env, userId);
   if (query.data === 'declaration:result:menu') return sendMenu(env, message.chat.id);
-  if (query.data === 'declaration:result:new') return sendDeclarationStart(env, message.chat.id, userId);
+  if (query.data === 'declaration:result:new') return sendDeclarationStart(env, message.chat.id, userId, { pilot: Boolean(state?.declarationPilotResult) });
+  if (state?.declarationPilotResult && state.declarationResultId !== message.message_id &&
+      state.stage === 'result' && query.data !== 'declaration:result:year:back') return;
   if (query.data === 'declaration:result:year:2027' && state?.mode === 'declaration' && state.stage === 'result') {
     const payment = calculateDeclarationPayment({ ...state, calculationYear: 2027 });
     await telegram(env, 'sendMessage', {
@@ -4825,13 +4962,15 @@ async function handleDeclarationCallback(env, query) {
     const payment = calculateDeclarationPayment(complete);
     await telegram(env, 'sendMessage', {
       chat_id: message.chat.id,
-      text: declarationResultText(complete, payment),
-      parse_mode: 'HTML',
-      reply_markup: declarationResultKeyboard(payment.calculationYear < 2027)
+      ...declarationResultMessage(complete, payment, declarationResultText(complete, payment))
     });
     return;
   }
   if (state?.mode !== 'declaration') return;
+  if (state.declarationCardId && message.message_id !== state.declarationCardId &&
+      !(state.stage === 'fts-name' && message.message_id === state.declarationVinMessageId)) return;
+  const editStep = payload => state.declarationCardId ? showDeclarationStep(env, message.chat.id, userId, state, payload)
+    : telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: message.message_id, ...payload });
   const assembly = query.data.match(/^declaration:assembly:(KZ|BY)$/);
   if (assembly) {
     if (!['paid-duty', 'paid-vat'].includes(state.stage) || state.country !== assembly[1]) return;
@@ -4865,20 +5004,28 @@ async function handleDeclarationCallback(env, query) {
       reply_markup: declarationPaidKeyboard(state.country)
     });
     await trackTemporaryMessage(env, userId, sent.message_id);
+    if (state.declarationPilotResult) {
+      await setCustomsState(env, userId, { ...state, stage: 'paid-vat', declarationCardId: sent.message_id });
+    }
     return;
   }
-  if (query.data === 'declaration:back:start') return sendDeclarationStart(env, message.chat.id, userId);
+  if (query.data === 'declaration:back:start') {
+    if (!state.declarationCardId) return sendDeclarationStart(env, message.chat.id, userId);
+    const input = { mode: 'declaration', stage: 'input', declarationCardId: state.declarationCardId };
+    await setCustomsState(env, userId, input);
+    return showDeclarationStep(env, message.chat.id, userId, input, { text: DECLARATION_START_TEXT.split('\n\n').slice(1).join('\n\n'), reply_markup: declarationKeyboard() });
+  }
   if (query.data === 'declaration:back:category') return promptDeclarationCategory(env, message.chat.id, userId, { ...state, stage: 'category' }, message);
   if (query.data === 'declaration:back:fts') return promptDeclarationFtsName(env, message.chat.id, userId, { ...state, stage: 'fts-name' }, message);
   if (query.data === 'declaration:back:country') {
     await setCustomsState(env, userId, { ...state, stage: 'country' });
-    await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: message.message_id, text: 'Выберите страну, в которой выдана декларация:', reply_markup: declarationCountryKeyboard() });
+    await editStep({ text: 'Выберите страну, в которой выдана декларация:', reply_markup: declarationCountryKeyboard() });
     return;
   }
   const price = query.data.match(/^declaration:price:(\d+)$/);
   const pricePage = query.data.match(/^declaration:prices:(\d+)$/);
   if (pricePage && state.stage === 'price-choice') {
-    await telegram(env, 'editMessageText', {chat_id:message.chat.id, message_id:message.message_id, ...declarationPriceChoices(state, Number(pricePage[1]))});
+    await editStep(declarationPriceChoices(state, Number(pricePage[1])));
     return;
   }
   if (price) {
@@ -4886,7 +5033,7 @@ async function handleDeclarationCallback(env, query) {
     const item = state.closest?.[Number(price[1])];
     if (!item) return;
     await setCustomsState(env, userId, { ...state, stage: 'country', priceName: item.name, priceRub: item.price, nameClarificationRequired: true });
-    await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: message.message_id, text: `Выбрано для предварительного расчёта:\n<b>${escapeHtml(item.name)}</b>\nСтоимость: <b>${formatMoney(item.price, true)}</b>\n\n${DECLARATION_NAME_WARNING}\n\nВыберите страну декларации:`, parse_mode: 'HTML', reply_markup: declarationCountryKeyboard() });
+    await editStep({ text: `Выбрано для предварительного расчёта:\n<b>${escapeHtml(item.name)}</b>\nСтоимость: <b>${formatMoney(item.price, true)}</b>\n\n${DECLARATION_NAME_WARNING}\n\nВыберите страну декларации:`, parse_mode: 'HTML', reply_markup: declarationCountryKeyboard() });
     return;
   }
   const category = query.data.match(/^declaration:category:(passenger|cargo|N1|N2|N3)$/);
@@ -4904,7 +5051,7 @@ async function handleDeclarationCallback(env, query) {
       await setCustomsState(env, userId, { ...state, stage: 'cargo-type', vehicle, cargoCandidates: error.details.candidates });
       const prompt = cargoTypePrompt(vehicle, error.details.candidates, true);
       prompt.reply_markup.inline_keyboard.at(-1)[0].callback_data = 'declaration:back:category';
-      await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: message.message_id, ...prompt, parse_mode: 'HTML' });
+      await editStep({ ...prompt, parse_mode: 'HTML' });
       return;
     }
     await promptDeclarationFtsName(env, message.chat.id, userId, {
@@ -4919,7 +5066,7 @@ async function handleDeclarationCallback(env, query) {
   if (!countryMatch) return;
   const country = DECLARATION_COUNTRIES[countryMatch[1]];
   await setCustomsState(env, userId, { ...state, stage: 'paid-duty', country: countryMatch[1], paidDuty: null, paidVat: null, paidDutyRub: null, paidVatRub: null, currencyRate: null, localAssembly: null });
-  await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: message.message_id, text: `Страна: <b>${country.label}</b>.\n\nУкажите уплаченную таможенную пошлину по коду <b>20-10</b> как указано в декларации.`, parse_mode: 'HTML', reply_markup: declarationPaidKeyboard(countryMatch[1]) });
+  await editStep({ text: `Страна: <b>${country.label}</b>.\n\nУкажите уплаченную таможенную пошлину по коду <b>20-10</b> как указано в декларации.`, parse_mode: 'HTML', reply_markup: declarationPaidKeyboard(countryMatch[1]) });
 }
 
 async function sendCalculationStart(env, chatId, userId = chatId) {
@@ -5472,6 +5619,13 @@ async function handleUpdate(env, update) {
     }
   }
   const adminId = String(env.ADMIN_ID || env.ADMIN_TELEGRAM_ID || '');
+  if (update.message?.chat?.type === 'private' &&
+      declarationPilotAllowed(env, update.message.chat.id, update.message.from?.id)) {
+    const text = update.message.text?.trim();
+    if (text === '/test_declaration') return openDeclarationPilot(env, update.message.chat.id);
+    if (text === '🧾 По декларации') return sendDeclarationStart(env, update.message.chat.id, update.message.from.id, { pilot: true });
+    if (text === '🏠 Главное меню') return sendMenu(env, update.message.chat.id);
+  }
   if (update.message && await handlePassportOcrMessage(env, update.message, telegram)) return;
   if (update.message && await handleContractMessage(env, update.message, telegram)) return;
   if (update.message && await handleServiceMessage(env, update.message, telegram)) return;
