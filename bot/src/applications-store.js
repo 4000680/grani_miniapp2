@@ -4,6 +4,20 @@ import { subscribeFts, runFtsAlarm } from './fts.js';
 import { checkWebsiteFts } from './fts-website.js';
 
 const MAX_APPLICATIONS = 20;
+const CONTRACT_IDLE_MS = 5 * 60_000;
+const CONTRACT_OFFER_MS = 30 * 60_000;
+
+function contractExpiresAt(draft) {
+  if (!draft) return 0;
+  return draft.stage && !draft.lastActivityAt ? draft.expiresAt - CONTRACT_OFFER_MS + CONTRACT_IDLE_MS : draft.expiresAt;
+}
+
+async function storeContractActivity(tx, draft) {
+  const lastActivityAt = Date.now();
+  const expiresAt = lastActivityAt + (draft.stage ? CONTRACT_IDLE_MS : CONTRACT_OFFER_MS);
+  await tx.put('contract-draft', { ...draft, expiresAt, lastActivityAt });
+  await tx.setAlarm(expiresAt);
+}
 
 function cleanText(value, max = 120) {
   return String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
@@ -41,22 +55,20 @@ export class ApplicationsStore extends DurableObject {
   async saveContractDraft(draft) {
     const storage = this.ctx.storage;
     await storage.transaction(async tx => {
-      const expiresAt = Date.now() + 30 * 60000;
-      await tx.put('contract-draft', { ...draft, expiresAt });
-      await tx.setAlarm(expiresAt);
+      await storeContractActivity(tx, draft);
     });
   }
 
   async getContractDraft() {
     const draft = await this.ctx.storage.get('contract-draft');
-    return draft?.expiresAt > Date.now() ? draft : null;
+    return contractExpiresAt(draft) > Date.now() ? draft : null;
   }
 
   async updateContractDraft(draft) {
     await this.ctx.storage.transaction(async tx => {
       const current = await tx.get('contract-draft');
-      if (current?.id === draft.id && current.expiresAt > Date.now()) {
-        await tx.put('contract-draft', { ...draft, messageIds: [...new Set([...(current.messageIds || []), draft.preview].filter(Boolean))], expiresAt: current.expiresAt });
+      if (current?.id === draft.id && contractExpiresAt(current) > Date.now()) {
+        await storeContractActivity(tx, { ...draft, messageIds: [...new Set([...(current.messageIds || []), draft.preview].filter(Boolean))] });
       }
     });
   }
@@ -64,8 +76,8 @@ export class ApplicationsStore extends DurableObject {
   async trackContractMessage(id, messageId) {
     return this.ctx.storage.transaction(async tx => {
       const draft = await tx.get('contract-draft');
-      if (draft?.id !== id || draft.expiresAt <= Date.now()) return false;
-      await tx.put('contract-draft', { ...draft, messageIds: [...new Set([...(draft.messageIds || []), messageId])] });
+      if (draft?.id !== id || contractExpiresAt(draft) <= Date.now()) return false;
+      await storeContractActivity(tx, { ...draft, messageIds: [...new Set([...(draft.messageIds || []), messageId])] });
       return true;
     });
   }
@@ -73,8 +85,8 @@ export class ApplicationsStore extends DurableObject {
   async claimContractDraft(id, expectedStage, stage) {
     return this.ctx.storage.transaction(async tx => {
       const current = await tx.get('contract-draft');
-      if (current?.id !== id || current.stage !== expectedStage || current.expiresAt <= Date.now()) return false;
-      await tx.put('contract-draft', { ...current, stage });
+      if (current?.id !== id || current.stage !== expectedStage || contractExpiresAt(current) <= Date.now()) return false;
+      await storeContractActivity(tx, { ...current, stage });
       return true;
     });
   }
@@ -111,12 +123,14 @@ export class ApplicationsStore extends DurableObject {
   }
 
   async alarm() {
-    const contract = await this.ctx.storage.get('contract-draft');
-    if (contract) {
-      if (contract.expiresAt <= Date.now()) await this.clearContractDraft(contract.id);
-      else await this.ctx.storage.setAlarm(contract.expiresAt);
-      return;
-    }
+    const handledContract = await this.ctx.storage.transaction(async tx => {
+      const draft = await tx.get('contract-draft');
+      if (!draft) return false;
+      if (contractExpiresAt(draft) <= Date.now()) await tx.delete('contract-draft');
+      else await tx.setAlarm(contractExpiresAt(draft));
+      return true;
+    });
+    if (handledContract) return;
     const send = async (env, method, data) => {
       const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
         signal: AbortSignal.timeout(10000), method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)

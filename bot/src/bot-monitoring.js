@@ -2,16 +2,19 @@ import { createDocumentTask } from './document-task.js';
 
 const ready = new WeakMap();
 const sections = { sbkts_scan:'Распознавание скана СБКТС', website_fts:'Сайт · проверка ФТС', admin:'Админка', document:'Загрузка PDF', group_document:'PDF в группе', fts:'Проверка ФТС', update:'Действие в боте', system:'Служебная задача' };
-const stages = new Set(['распознавание скана СБКТС в Gemini','расчёт по данным скана','журнал ошибок','открытие карточки пользователя','открытие админки','запрос сайта к ФТС','сохранение статуса загрузки','получение файла из Telegram','скачивание PDF из Telegram','проверка доступа к подписи','чтение PDF и расчёт','запуск проверки','обновление кнопки ФТС','проверка ФТС','доставка результата','обработка обновления']);
+const stages = new Set(['распознавание скана СБКТС в GPT','распознавание скана СБКТС в Gemini','расчёт по данным скана','журнал ошибок','открытие карточки пользователя','открытие админки','запрос сайта к ФТС','сохранение статуса загрузки','получение файла из Telegram','скачивание PDF из Telegram','проверка доступа к подписи','чтение PDF и расчёт','запуск проверки','обновление кнопки ФТС','проверка ФТС','доставка результата','обработка обновления']);
 const reasons = {
  SCAN_HTTP_400:'Gemini отклонил параметры запроса', SCAN_HTTP_401:'Gemini не принял авторизацию',
  SCAN_HTTP_403:'Gemini отказал в доступе', SCAN_HTTP_404:'Модель Gemini недоступна',
  SCAN_HTTP_413:'Gemini отклонил размер запроса', SCAN_HTTP_429:'Gemini ограничил запросы',
  SCAN_HTTP_500:'Внутренний сбой Gemini', SCAN_HTTP_503:'Gemini временно недоступен',
  SCAN_HTTP_504:'Gemini не ответил вовремя', SCAN_HTTP_ERROR:'Ошибка ответа Gemini',
- SCAN_RESPONSE:'Gemini вернул нечитаемый ответ', SCAN_INCOMPLETE:'Gemini вернул неполный ответ',
+ SCAN_OPENAI_TIMEOUT:'GPT не ответил вовремя', SCAN_OPENAI_QUOTA:'Исчерпан лимит OpenAI',
+ SCAN_OPENAI_ACCESS:'OpenAI отказал в доступе', SCAN_OPENAI_RATE_LIMIT:'OpenAI ограничил запросы',
+ SCAN_OPENAI_REQUEST:'OpenAI отклонил запрос', SCAN_OPENAI_UNAVAILABLE:'OpenAI временно недоступен',
+ SCAN_RESPONSE:'Не удалось разобрать ответ GPT', SCAN_INCOMPLETE:'Gemini вернул неполный ответ',
  SCAN_FIELDS:'Не распознаны год или категория', SCAN_TYPE:'Gemini не подтвердил тип документа',
- SCAN_FILE:'Неподходящий размер файла', SCAN_NETWORK:'Не удалось получить ответ Gemini',
+ SCAN_FILE:'Неподходящий размер файла', SCAN_NETWORK:'Не удалось получить ответ GPT',
 
  WEBSITE_FTS_ERROR:'Сайт не получил результат проверки ФТС', DOCUMENT_TIMEOUT:'Превышено время ожидания', DOCUMENT_ERROR:'Не удалось обработать документ',
  FTS_START_FAILED:'Не удалось запустить проверку ФТС', FTS_BUTTON_FAILED:'Не удалось обновить кнопку ФТС',
@@ -50,6 +53,7 @@ export function incidentText(row) {
  return `🚨 Сбой бота\n${sections[row.section] || sections.update}\nЭтап: ${row.stage}\n${reasons[row.code] || reasons.UNHANDLED_ERROR}\nКод: ${row.code}\nПользователь: ${row.user_id || 'не определён'}\nВремя: ${time} МСК\nПовторений: ${row.occurrences}`;
 }
 export async function reportBotIncident(env, info) {
+ if(info.section==='sbkts_scan' && ['SCAN_TYPE','SCAN_FIELDS','SCAN_FILE'].includes(info.code))return;
  if(!env.ANALYTICS_DB) return;
  try {await bounded(async()=>{
   const db=env.ANALYTICS_DB;await schema(db);
