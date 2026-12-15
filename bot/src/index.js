@@ -4738,6 +4738,7 @@ function declarationResultMessage(state, payment, resultText) {
   const breakdown = resultText.slice(resultText.indexOf('\n') + 1).trimStart();
   if (state.declarationRichCard) return {
     text: summary,
+    foldBreakdown: true,
     detailsTitle,
     details: [
       state.vehicle.vin && `<b>VIN:</b> ${escapeHtml(state.vehicle.vin)}`,
@@ -5107,7 +5108,7 @@ async function handleDeclarationCallback(env, query) {
   if (query.data === 'declaration:result:year:2027' && state?.mode === 'declaration' && state.stage === 'result') {
     const payment = calculateDeclarationPayment({ ...state, calculationYear: 2027 });
     if (state.declarationRichCard) return editDeclarationCard(env, telegram, message.chat.id, message.message_id, {
-      text: '📅 Расчёт по ставкам 2027 года', detailsTitle: 'Разбивка расчёта',
+      text: '📅 Расчёт по ставкам 2027 года', detailsTitle: 'Разбивка расчёта', foldBreakdown: true,
       details: formatUtilYearReference(payment.util, 2027, true), reply_markup: declarationYearReferenceKeyboard()
     });
     await telegram(env, 'sendMessage', {
