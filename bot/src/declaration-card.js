@@ -17,7 +17,16 @@ function renderButton(button, primary) {
   throw new Error('Unsupported declaration card button');
 }
 
-export function declarationCardPayload({ text, progress, details, detailsTitle = 'Подробности', reply_markup }, flat = false) {
+// A multi-paragraph expandable quote can leave its expanded height on iOS.
+function resultBlock(details, title, paragraphs) {
+  const lines = details.trim().split('\n');
+  const car = lines.findIndex(line => line.startsWith('<b>Автомобиль:</b>'));
+  const preview = car >= 0 ? paragraphs(lines.splice(0, car + 1).join('\n')) : '';
+  return preview + '<details><summary>' + escape(title) + '</summary>' +
+    paragraphs(lines.join('\n')) + '</details>';
+}
+
+export function declarationCardPayload({ text, progress, foldBreakdown, details, detailsTitle = 'Подробности', reply_markup }, flat = false) {
   const paragraphs = value => String(value).trim().split(/\n\s*\n/)
     .map(paragraph => '<p>' + paragraph.replaceAll('\n', '<br>') + '</p>').join('');
   const rows = reply_markup?.inline_keyboard || [];
@@ -39,8 +48,9 @@ export function declarationCardPayload({ text, progress, details, detailsTitle =
     (more ? '<details><summary>Ещё</summary>' + more + '</details>' : '');
   return {
     rich_message: {
-      html: paragraphs(text) + (app && !flat ? '' : steps) + (details
-        ? '<blockquote expandable><p><b>' + escape(detailsTitle) + '</b></p>' + paragraphs(details) + '</blockquote>' : '') + buttons
+      html: paragraphs(text) + (app && !flat ? '' : steps) + (foldBreakdown && details
+        ? resultBlock(details, detailsTitle, paragraphs)
+        : details ? '<blockquote expandable><p><b>' + escape(detailsTitle) + '</b></p>' + paragraphs(details) + '</blockquote>' : '') + buttons
     },
     reply_markup: { inline_keyboard: [] }
   };

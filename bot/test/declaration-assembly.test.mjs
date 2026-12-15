@@ -47,7 +47,9 @@ test('rich pilot updates the same message through payments and keeps the final c
   assert.match(edits[3].rich_message.html,/Рассчитываю итог/);
   assert.match(edits[3].rich_message.html,/Стоимость по перечню найдена<br>✓ Пошлина принята<br>✓ НДС принят/);
   assert.match(edits[4].rich_message.html,/<tg-button type="copy_text"/);
-  assert.match(edits[4].rich_message.html,/<blockquote expandable><p><b>Подробности .+Доплата НДС.+<\/blockquote>/s);
+  const finalHtml = edits[4].rich_message.html;
+  assert.doesNotMatch(finalHtml, /<blockquote/);
+  assert.match(finalHtml, /Автомобиль:.+<details><summary>Подробности .+?<\/summary>.+Российские платежи.+Доплата НДС.+Итого к оплате.+?<\/details><tg-button-row>/s);
   assert.deepEqual(h.messages.filter(message=>message.method==='deleteMessage').map(message=>message.message_id),[61,62]);
   assert.equal(h.messages.filter(message=>message.method==='sendMessage').length,0);
   assert.equal(h.state().declarationResultId,51);
