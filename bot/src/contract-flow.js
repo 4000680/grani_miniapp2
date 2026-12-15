@@ -373,6 +373,9 @@ export async function handleContractMessage(env, message, send) {
   const store = flowStore(env, userId);
   let draft = await store.getContractDraft();
   if (!draft) return false;
+  const document = message.document;
+  if (draft.stage === 'review' && document &&
+      (document.mime_type === 'application/pdf' || /\.pdf$/i.test(document.file_name || ''))) return false;
   if (draft.stage === 'scan') {
     if (env.OPENAI_API_KEY || env.GEMINI_API_KEY) await handleScanUpload(env, message, send, store, draft);
     return true;
