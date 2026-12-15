@@ -192,3 +192,45 @@ test('assembly remains selectable at the VAT step and resets an earlier positive
   assert.equal(h.state().stage,'result');assert.equal(h.state().paidDutyRub,0);
   assert.equal(h.state().paidVatRub,0);
 });
+
+test('pilot closes first declaration screen, protects results and ignores stale Back',async()=>{
+  let state=null, flow={temporaryMessageIds:[10,11]}, seq=11;
+  const removed=[], cards=new Map([[10,{text:'Меню'}],[11,{text:'✅ Расчёт утильсбора'}]]);
+  const store={getAdminCardPilot:async()=>true,getAdminPilotCard:async id=>cards.get(id)};
+  const env={ADMIN_ID:'123',APPLICATIONS:{getByName:()=>store}};
+  const noop=async()=>{};
+  const ctx=vm.createContext({
+    MENU_TEXT:'Меню',START_MENU_TEXT:'Привет',UTIL_START_TEXT:'Утиль',DECLARATION_START_TEXT:'Расчёт',
+    declarationCardPayload, applicationsStub:()=>store, isPermanentResultText:t=>t.startsWith('✅'),
+    getCustomsState:async()=>state,setCustomsState:async(e,id,next)=>{state=next;},
+    resetCustomsFlowForMainMenu:async()=>{state=null;},cleanupCustomsMessages:noop,
+    getMessageFlowState:async()=>flow,setMessageFlowState:async(e,id,next)=>{flow=next;},
+    clearMessageFlowState:async()=>{flow=null;},personalMenuKeyboard:noop,
+    closePassportOcrTest:noop,closeBlueInkPrompt:noop,clearSupportSession:noop,clearOrganizationCatalogState:noop,
+    telegram:async(e,method,data)=>{
+      if(method==='deleteMessage'){removed.push(data.message_id);return true;}
+      cards.set(++seq,data);return {message_id:seq};
+    }
+  });
+  for (const [a,b] of [['function mergeTemporaryMessageIds','function mergeCustomsMessageIds'],
+    ['async function sendMenu(','async function editMenu('],['function declarationKeyboard(','async function sendCalculationStart(']]) {
+    vm.runInContext(source.slice(source.indexOf(a),source.indexOf(b)),ctx);
+  }
+  await ctx.sendDeclarationStart(env,123);
+  assert.deepEqual(removed,[10]);
+  const back=id=>ctx.handleDeclarationCallback(env,{data:'declaration:back:start',from:{id:123},message:{chat:{id:123},message_id:id}});
+  await back(55);
+  assert.equal(state.declarationCardId,12);
+  await back(12);
+  assert.deepEqual(removed,[10,12]);
+  assert.equal(cards.get(13).text,'Меню');
+  assert.equal(state,null);
+  state={stage:'result',declarationRichCard:true,declarationResultId:14};
+  await ctx.sendMenu(env,123);
+  assert.ok(!removed.includes(14));
+  const command={chat:{type:'private',id:123},from:{id:123},text:'/menu',message_id:17};
+  await assert.rejects(ctx.acceptedPilotCommand(env,command,async()=>{throw Error('offline')}));
+  assert.ok(!removed.includes(17));
+  await ctx.acceptedPilotCommand(env,command,noop);
+  assert.equal(removed.at(-1),17);
+});
