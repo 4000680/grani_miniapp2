@@ -1,3 +1,4 @@
+import { withTask } from './task-feed.js';
 import { taskPage } from './task-page.js';
 import { getWorkAccess, setWorkAccess } from './work-access.js';
 import { canUseSbktsScan, setSbktsScanAccess } from './sbkts-scan-access.js';
@@ -1075,7 +1076,7 @@ async function releaseTemporaryMessage(env, userId, messageId) {
 async function deleteBotMessage(env, chatId, messageId, label = 'Temporary message cleanup') {
   if (!Number.isInteger(messageId) || messageId <= 0) return;
   try {
-    await telegram(env, 'deleteMessage', { chat_id: chatId, message_id: messageId });
+    return await telegram(env, 'deleteMessage', { chat_id: chatId, message_id: messageId });
   } catch (error) {
     console.warn(label + ':', error.message || error);
   }
@@ -1092,14 +1093,15 @@ async function retirePilotMenus(env, userId, chatId, keep) {
   const store = applicationsStub(env, userId);
   if (!await store.getAdminCardPilot()) return;
   const flow = await getMessageFlowState(env, userId);
-  for (const id of mergeTemporaryMessageIds(flow?.temporaryMessageIds)) {
+  const menus = await store.pilotMenuIds?.().catch(() => []) || [];
+  for (const id of new Set([...mergeTemporaryMessageIds(flow?.temporaryMessageIds), ...menus])) {
     if (id === keep) continue;
     const card = await store.getAdminPilotCard(id);
     if (!card || isPermanentResultText(card.text?.replace(/<[^>]+>/g, ''))) continue;
     const rows = card.reply_markup?.inline_keyboard || [];
     if (card.text === MENU_TEXT || card.text === START_MENU_TEXT || card.text === UTIL_START_TEXT ||
         card.text === '💼 Работа' || rows.flat().some(b => b.callback_data === 'menu:declaration')) {
-      await deleteBotMessage(env, chatId, id, 'Pilot navigation cleanup');
+      if (await deleteBotMessage(env, chatId, id, 'Pilot navigation cleanup')) await store.saveAdminPilotCard(id, null);
     }
   }
 }
@@ -3871,6 +3873,49 @@ async function handleDocumentVolumeReply(env, message) {
   return true;
 }
 
+async function collapseDocumentResult(env, query) {
+  const { message, from } = query;
+  const userId = from.id;
+  if (await documentPilot(env, {chat: message.chat, from}, null) && /^✅ (СБКТС распознан|Выписка ЭПТС распознана)/.test(message.text)) {
+    const card = await applicationsStub(env, userId).getAdminPilotCard(message.message_id);
+    if (card?.text && !card.text.includes(' · Итог')) {
+      await telegram(env, 'editMessageText', { chat_id: userId, message_id: message.message_id,
+        ...card, text: card.text.replace('\n', ' · Итог\n') }).catch(() => console.warn('Result collapse unavailable'));
+    }
+  }
+}
+
+async function documentPilot(env, message, state) {
+  return state?.mode !== 'declaration' && message.chat.type === 'private' &&
+    declarationPilotAllowed(env, message.chat.id, message.from?.id) &&
+    await applicationsStub(env, message.chat.id)?.getAdminCardPilot().catch(() => false);
+}
+
+async function documentProgress(env, chatId, id, text) {
+  const card = await withTask(env, chatId, id, { text, documentTask: true });
+  await telegram(env, 'editMessageText', { chat_id: chatId, message_id: id, text,
+    reply_markup: card.reply_markup || { inline_keyboard: [] } }).catch(() => console.warn('Document progress unavailable'));
+}
+
+async function documentResultCard(env, message, status, vehicle, result, keyboard, contractButton) {
+  const chatId = message.chat.id;
+  const id = status.message_id;
+  const identity = [vehicle.surname, vehicle.vin].filter(Boolean).join(' / ');
+  const signature = vehicle.signatureCheck || vehicle.signatureUnavailable ? declarationSignatureText(vehicle) : '';
+  const [title, ...rest] = result.split('\n');
+  const text = [title, identity && escapeHtml(identity), signature && escapeHtml(signature), rest.join('\n').trim()].filter(Boolean).join('\n\n');
+  const rows = keyboard.inline_keyboard;
+  if (identity && identity.length <= 256) rows.unshift([{ text: '⧉', copy_text: { text: identity } }]);
+  if (contractButton) rows.unshift([contractButton]);
+  const card = await withTask(env, chatId, id, { text: result, documentTask: true, completed: true, reply_markup: keyboard });
+  const reply_markup = card.reply_markup;
+  await offerFtsCheck(env, { from: message.from, chat: message.chat, message_id: id, reply_markup },
+    vehicle, async (_, method, data) => {
+      if (method === 'editMessageReplyMarkup') reply_markup.inline_keyboard = data.reply_markup.inline_keyboard;
+    }, { contractButton }).catch(() => console.warn('Document FTS action unavailable'));
+  await telegram(env, 'editMessageText', { chat_id: chatId, message_id: id, text, parse_mode: 'HTML', reply_markup });
+}
+
 async function finishDocumentCalculation(env, message, status, declarationState, vehicle, util, deadline) {
   const userId = message.from?.id || message.chat.id;
   if (declarationState?.declarationCardId &&
@@ -3879,7 +3924,8 @@ async function finishDocumentCalculation(env, message, status, declarationState,
     try { await createDocumentTask(1000).run('запись статистики документа', () => recordDocumentType(env.ANALYTICS_DB, message.from?.id, vehicle.type === 'sbkts' ? 'sbkts' : 'epts')); }
     catch (error) { console.error('Analytics document tracking failed', error); }
   }
-  if (vehicle.signatureCheck || vehicle.signatureUnavailable) {
+  const pilot = env.APPLICATIONS && await documentPilot(env, message, declarationState);
+  if (!pilot && (vehicle.signatureCheck || vehicle.signatureUnavailable)) {
     if (declarationState?.declarationRichCard) declarationState = {
       ...declarationState, declarationSignature: declarationSignatureText(vehicle)
     };
@@ -3907,12 +3953,14 @@ async function finishDocumentCalculation(env, message, status, declarationState,
   if (declarationState?.stage === 'document-volume') await clearCustomsState(env, userId);
   const cases = peniCases(util);
   const result = formatDocumentResult(vehicle, util, deadline);
-  await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: status.message_id,
+  if (pilot) await documentResultCard(env, message, status, vehicle, result,
+    calculationResultKeyboard(todayUtc().getUTCFullYear() < 2027), declarationState?.contractButton);
+  else await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: status.message_id,
     text: result, parse_mode: 'HTML', reply_markup: calculationResultKeyboard(todayUtc().getUTCFullYear() < 2027) });
   await saveApplication(env, message.from?.id, applicationFromVehicle(vehicle, util), result, 'HTML');
   await releaseTemporaryMessage(env, userId, status.message_id);
   if (!vehicle.issueDate) await sendIssueDatePrompt(env, message.chat.id, cases);
-  await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id, declarationState?.contractButton).catch(() => null);
+  if (!pilot) await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id, declarationState?.contractButton).catch(() => null);
   await saveUtilYearContext(env, userId, vehicle, deadline);
   if (env.APPLICATIONS && message.document && message.chat.type === 'private' && message.from?.id === message.chat.id &&
       declarationPilotAllowed(env, message.chat.id, userId) && await applicationsStub(env, userId)?.getAdminCardPilot().catch(() => false)) {
@@ -4143,6 +4191,8 @@ async function handleDocument(env, message) {
   const task = createDocumentTask();
   try {
     await task.run('сохранение статуса загрузки', () => trackTemporaryMessage(env, userId, status.message_id), 2000);
+    const pilot = env.APPLICATIONS && await documentPilot(env, message, declarationState);
+    if (pilot) await documentProgress(env, userId, status.message_id, 'Загружаю PDF…');
     const file = await task.run('получение файла из Telegram', signal => telegram(env, 'getFile', { file_id: document.file_id }, { signal }), 6000);
     const bytes = await task.run('скачивание PDF из Telegram', async signal => {
       const response = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`, { signal });
@@ -4159,9 +4209,11 @@ async function handleDocument(env, message) {
         text: 'Читаю данные из PDF…', progress: ['✓ Файл получен']
       });
     }
+    if (pilot) await documentProgress(env, userId, status.message_id, 'Читаю данные из PDF…');
     const { document: parsedDocument, vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes, new Date(), { checkSignature }));
     if (fallback && !await fallback.settleSbktsFallback()) return;
     fallback = null;
+    if (pilot) await documentProgress(env, userId, status.message_id, 'Проверяю результат и готовлю карточку…');
     let contractButton = null;
     if (message.chat.type === 'private' && String(message.chat.id) === String(userId)) {
       if (vehicle.type === 'sbkts') contractButton = await offerContractFromSbkts(env, userId, parsedDocument).catch(() => null);
@@ -5323,6 +5375,7 @@ async function handleCalculationCallback(env, query) {
     if (state?.stage === 'document-volume') await clearCustomsState(env, userId);
   }
   if (query.data === 'calc:result:menu' || (query.data === 'calc:menu' && isPermanentResultText(message.text))) {
+    if (env.APPLICATIONS) await collapseDocumentResult(env, query);
     await sendMenu(env, message.chat.id);
     return;
   }

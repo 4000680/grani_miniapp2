@@ -51,7 +51,8 @@ test('private menu preserves permissions, callbacks, app URL and neutral seconda
     assert.equal(html.match(/ style=/g).length, 1);
     assert.match(html, /data="menu:util" style="success"/);
     assert.equal(html.includes('Работа'), work);
-    assert.match(html, /<details><summary>Дополнительно.*info:contact.*info:donate/);
+    assert.doesNotMatch(html, /<details>/);
+    assert.match(html, /🛞.*☎️.*❤️/);
     assert.match(html, /a=1&amp;b=2/);
     assert.deepEqual([...html.matchAll(/ data="([^"]+)"/g)].map(m => m[1]).sort(), ids.sort());
     assert.deepEqual((await h.store.getAdminPilotCard(10)).reply_markup, data.reply_markup);
@@ -60,5 +61,19 @@ test('private menu preserves permissions, callbacks, app URL and neutral seconda
     rows.push([{ text: 'Extra', callback_data: 'extra' }]);
     await h.send('sendMessage', data, true);
     assert.match(h.calls[2].data.rich_message.html, /data="extra"/);
+  }
+});
+
+test('document details, signature, inline copy and all actions collapse together after markup edits', async () => {
+  const h = harness();
+  const text = '✅ <b>СБКТС распознан</b>\n\nА &amp; Б / VIN\n\nПодпись проверена\n\nМощность\n\nПени';
+  const rows = [[{ text: '⧉', copy_text: { text: 'А & Б / VIN' } }],
+    [{ text: 'Меню', callback_data: 'calc:result:menu' }]];
+  await h.send('editMessageText', { chat_id: 1, message_id: 8, text, parse_mode: 'HTML', reply_markup: {inline_keyboard:rows} });
+  await h.send('editMessageReplyMarkup', { chat_id: 1, message_id: 8, reply_markup: {inline_keyboard:rows} });
+  for (const call of h.calls) {
+    const html = call.data.rich_message.html;
+    assert.match(html, /^<details><summary>✅ <b>СБКТС распознан<\/b><\/summary><p>А &amp; Б \/ VIN <tg-button type="copy_text" text="А &amp; Б \/ VIN">⧉<\/tg-button>.*Подпись.*Мощность.*Пени.*calc:result:menu.*<\/details>$/);
+    assert.doesNotMatch(html, /blockquote/);
   }
 });

@@ -332,6 +332,15 @@ export class ApplicationsStore extends DurableObject {
     return {steps: await this.ctx.storage.get('task:' + id), history: recent};
   }
 
+  async pilotMenuIds() {
+    const keys = await this.ctx.storage.get('admin-pilot-card-index') || [];
+    if (!keys.length) return [];
+    const cards = await this.ctx.storage.get(keys);
+    return [...cards].filter(([, card]) => card.reply_markup?.inline_keyboard?.flat()
+      .some(b => b.callback_data === 'menu:declaration'))
+      .map(([key]) => Number(key.split(':').at(-1)));
+  }
+
   async getAdminPilotCard(messageId) {
     if (!messageId) return null;
     return (await this.ctx.storage.get(`admin-pilot-card:${messageId}`)) || null;
