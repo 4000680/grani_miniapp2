@@ -49,6 +49,18 @@ test('fills three VIN tables and both currencies while preserving image bytes', 
   assert.deepEqual(result[picture], image);
 });
 
+test('renders missing fields as editable blanks without fabricating a VIN, date or price', () => {
+  const part = 'word/document.xml';
+  const controls = Array.from({ length: 17 }, (_, i) =>
+    `<w:sdt><w:sdtPr><w:tag w:val="vin_${String(i + 1).padStart(2, '0')}"/></w:sdtPr><w:t xml:space="preserve">X</w:t></w:sdt>`).join('');
+  const input = zipSync({ [part]: strToU8('{{buyer_name}} {{seller_initials}} {{contract_date}} {{price_rub_words}} {{price_byn_words}}' + controls.repeat(3)) });
+  const result = unzipSync(renderRbContract(input, { buyer_name: fields.buyer_name }, null));
+  const xml = strFromU8(result[part]);
+  assert.ok(xml.startsWith(`${fields.buyer_name} ________ ________ ________ ________`));
+  assert.equal((xml.match(/<w:t xml:space="preserve"> <\/w:t>/g) || []).length, 51);
+  assert.doesNotMatch(xml, /\{\{|>X<|ноль/);
+});
+
 function rbBot(overrides = {}) {
   let draft;
   const messages = [];
@@ -87,7 +99,7 @@ test('ДКП РБ is in the existing contract menu and supports a full manual dr
   assert.ok(messages.at(-1).reply_markup.inline_keyboard.flat().some(button => button.text === 'ДКП РБ'));
   await press('rb-open');
   assert.deepEqual(messages.at(-1).reply_markup.inline_keyboard.flat().map(button => button.text),
-    ['← Договор', 'Главное меню', 'Отмена']);
+    ['Получить договор', '← Договор', 'Главное меню', 'Отмена']);
   assert.match(messages.at(-1).text, /Осталось заполнить полей: 15/);
   const manual = [
     `ФИО комитента: ${fields.seller_name}`, `Паспорт комитента: ${fields.seller_passport}`,
@@ -196,4 +208,34 @@ test('the checklist accepts files directly and holds conflicting identity for ma
   await sendMessage({ text: `ФИО покупателя: ${fields.buyer_name}\nДата: ${fields.contract_date}\nСтоимость: 1 500 000` });
   assert.deepEqual(draft().conflicts, {});
   assert.equal(draft().fields.price_rub, fields.price_rub);
+});
+
+
+test('a partial checklist opens Word confirmation without a price or a date', async t => {
+  const { callback, press, draft, sendMessage, messages } = rbBot();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('No call expected'); });
+  await callback('contract:open');
+  await press('rb-open');
+  await sendMessage({ text: `ФИО покупателя: ${fields.buyer_name}` });
+  assert.ok(messages.at(-1).reply_markup.inline_keyboard.flat().some(button => button.text === 'Получить договор'));
+  await sendMessage({ text: 'Получить договор' });
+  assert.equal(draft().stage, 'rb-review');
+  assert.equal(draft().quote, null);
+  assert.match(messages.at(-1).text, /Полей для ручного заполнения в Word: 14/);
+  assert.ok(messages.at(-1).reply_markup.inline_keyboard.flat().some(button => button.callback_data.endsWith(':rb-confirm')));
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('confirmation remains available when the official currency quote fails', async t => {
+  const { callback, press, draft, sendMessage, messages } = rbBot();
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  await callback('contract:open');
+  await press('rb-open');
+  await sendMessage({ text: `Дата: ${fields.contract_date}\nСтоимость: ${fields.price_rub}` });
+  await press('rb-quote');
+  assert.equal(draft().stage, 'rb-review');
+  assert.equal(draft().quote, null);
+  assert.match(messages.at(-1).text, /1 500 000 RUB/);
+  assert.match(messages.at(-1).text, /Не удалось получить курс НБРБ/);
+  assert.ok(messages.at(-1).reply_markup.inline_keyboard.flat().some(button => button.callback_data.endsWith(':rb-confirm')));
 });
