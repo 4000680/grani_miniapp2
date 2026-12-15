@@ -42,7 +42,11 @@ test('rich pilot updates the same message through payments and keeps the final c
   const edits = h.messages.filter(message=>message.method==='editMessageText');
   assert.equal(edits.length,5);
   assert.ok(edits.every(message=>message.message_id===51 && !message.text));
+  assert.ok(edits.every(message=>message.reply_markup.inline_keyboard.length===0));
+  assert.match(edits[0].rich_message.html, /<tg-button-row>.*data="declaration:assembly:KZ"/);
   assert.match(edits[3].rich_message.html,/Рассчитываю итог/);
+  assert.match(edits[3].rich_message.html,/Стоимость по перечню найдена<br>✓ Пошлина принята<br>✓ НДС принят/);
+  assert.match(edits[4].rich_message.html,/<tg-button type="copy_text"/);
   assert.match(edits[4].rich_message.html,/<details><summary>Подробности .+Доплата НДС/s);
   assert.deepEqual(h.messages.filter(message=>message.method==='deleteMessage').map(message=>message.message_id),[61,62]);
   assert.equal(h.messages.filter(message=>message.method==='sendMessage').length,0);

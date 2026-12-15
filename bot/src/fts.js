@@ -3,6 +3,7 @@ import { canCheckFts } from './fts-access.js';
 import { editDeclarationCard } from './declaration-card.js';
 
 const DAY = 86400000;
+const declarationTitle = '🧾 <b>Расчёт по декларации</b>\n\n';
 const escape = value => String(value ?? 'не указано').slice(0, 300).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const clean = value => String(value || '').replace(/\s/g, '').toUpperCase();
 // Preserve punctuation and every model character; only case/spacing are cosmetic.
@@ -75,6 +76,12 @@ export async function offerFtsCheck(env, message, vehicle, send, options = {}) {
     : -1;
   rows.splice(contractIndex < 0 ? rows.length : contractIndex, 0,
     [{ text: options.declaration ? '🔎 Сверить с ФТС' : '🔎 Проверить ФТС', callback_data: `fts:check:${id}` }]);
+  if (options.pilotCard) {
+    await editDeclarationCard(env, send, userId, message.message_id, {
+      ...options.pilotCard, text: declarationTitle + options.pilotCard.text, reply_markup: { inline_keyboard: rows }
+    });
+    return;
+  }
   await send(env, 'editMessageReplyMarkup', { chat_id: userId, message_id: message.message_id,
     reply_markup: { inline_keyboard: rows } });
 }
@@ -107,26 +114,29 @@ export async function handleFtsCallback(env, query, send) {
   const job = env.APPLICATIONS.getByName(`fts:${field}:${value}`);
   // Keep the VIN text and all unrelated buttons. Only the FTS action is
   // consumed; a duplicate Telegram callback sees "not modified" and stops.
-  const originalMarkup = message.reply_markup || { inline_keyboard: [] };
+  const originalMarkup = pilotCard ? {
+    inline_keyboard: [...pilotCard.reply_markup.inline_keyboard,
+      [{ text: retryKey ? 'Повторить проверку ФТС' : '🔎 Сверить с ФТС', callback_data: query.data }]]
+  } : message.reply_markup || { inline_keyboard: [] };
   const remainingButtons = (originalMarkup.inline_keyboard || [])
     .map(row => row.filter(button => button.callback_data !== query.data))
     .filter(row => row.length);
   try {
-    await send(env, 'editMessageReplyMarkup', { chat_id: userId, message_id: message.message_id,
+    if (pilotCard) await editDeclarationCard(env, send, userId, pilotCard.messageId, {
+      ...pilotCard, text: declarationTitle + '⏳ Сверяю наименование с ФТС…', reply_markup: { inline_keyboard: remainingButtons }
+    }, { requireChange: true });
+    else await send(env, 'editMessageReplyMarkup', { chat_id: userId, message_id: message.message_id,
       reply_markup: { inline_keyboard: remainingButtons } });
   } catch (error) {
     if (!/message is not modified/i.test(error.message || '')) {
       await reportBotIncident(env, { section: 'fts', userId, code: 'FTS_BUTTON_FAILED', stage: 'обновление кнопки ФТС' });
-      await send(env, 'sendMessage', { chat_id: userId, text: '🔴 Не удалось запустить проверку ФТС: кнопка не обновилась. Попробуйте ещё раз.' });
+      if (!pilotCard) await send(env, 'sendMessage', { chat_id: userId, text: '🔴 Не удалось запустить проверку ФТС: кнопка не обновилась. Попробуйте ещё раз.' });
     }
     return true;
   }
   let waiting;
   try {
-    if (pilotCard) await editDeclarationCard(env, send, userId, pilotCard.messageId, {
-      ...pilotCard, text: '⏳ Сверяю наименование с ФТС…', reply_markup: { inline_keyboard: remainingButtons }
-    });
-    else {
+    if (!pilotCard) {
       waiting = await send(env, 'sendMessage', { chat_id: userId, text: 'Проверка запущена, ожидаем ответ.' });
       if (!waiting?.message_id) throw new Error('FTS status message was not created');
     }
@@ -315,8 +325,9 @@ export async function runFtsAlarm(storage, env, send, fetcher = fetch) {
             text: 'Повторить проверку ФТС', callback_data: `fts:retry:${subscriber.contextId}:${completed.retryKey}`
           }]);
           await editDeclarationCard(env, send, subscriber.userId, card.messageId, {
-            ...card, text: !canCheck ? 'Доступ к проверке ФТС отозван.'
-              : completed.result.code ? 'Проверка ФТС завершилась с ошибкой.' : '✅ Ответ ФТС получен. Подтвердите наименование.',
+            ...card, text: declarationTitle + (!canCheck ? 'Доступ к проверке ФТС отозван.'
+              : completed.result.code ? 'Проверка ФТС завершилась с ошибкой.' : '✅ Ответ ФТС получен. Подтвердите наименование.'),
+            progress: [...(card.progress || []), ...(canCheck && !completed.result.code ? ['✓ Данные получены от ФТС'] : [])],
             detailsTitle: canCheck ? 'Данные автомобиля и сверка ФТС' : card.detailsTitle,
             details: [card.details, ...(canCheck ? ftsResultMessages(completed.result, subscriber.document) : [])].join('\n\n'),
             reply_markup: { inline_keyboard: rows }

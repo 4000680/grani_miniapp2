@@ -3982,6 +3982,9 @@ async function runSbktsScan(env, message, card, offer, declarationState, budget 
     const bytes = await downloadTelegramDocument(env, offer.media, task);
     if (declarationState?.declarationRichCard && await isCurrentDeclarationDocument(env, userId, declarationState)) {
       await deleteBotMessage(env, userId, message.message_id, 'Declaration file cleanup');
+      await showDeclarationStep(env, message.chat.id, userId, declarationState, {
+        text: 'Распознаю данные скана…', progress: ['✓ Файл получен']
+      });
     }
     const includeApplicant = await task.run('проверка доступа к договору', () => canFillContract(env, userId), 1000).catch(() => false);
     stage = 'распознавание скана СБКТС в GPT';
@@ -4098,6 +4101,12 @@ async function handleDocument(env, message) {
       await deleteBotMessage(env, userId, message.message_id, 'Declaration file cleanup');
     }
     const checkSignature = message.chat.type === 'private' && await task.run('проверка доступа к подписи', () => canCheckSignature(env, message.from?.id), 1500).catch(() => false);
+    if (declarationState?.declarationRichCard) {
+      if (!await isCurrentDeclarationDocument(env, userId, declarationState)) return;
+      await showDeclarationStep(env, message.chat.id, userId, declarationState, {
+        text: 'Читаю данные из PDF…', progress: ['✓ Файл получен']
+      });
+    }
     const { document: parsedDocument, vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes, new Date(), { checkSignature }));
     if (fallback && !await fallback.settleSbktsFallback()) return;
     fallback = null;
@@ -4648,6 +4657,12 @@ async function showDeclarationStep(env, chatId, userId, state, payload) {
     ].filter(Boolean).join('\n');
     await editDeclarationCard(env, telegram, chatId, state.declarationCardId, {
       details: vehicleDetails, detailsTitle: 'Данные автомобиля',
+      progress: [
+        state.declarationSourceId && state.vehicle && '✓ Файл получен',
+        state.declarationSourceId && state.vehicle && '✓ Данные автомобиля распознаны',
+        state.priceRub && '✓ Стоимость по перечню найдена',
+        state.paidDuty != null && '✓ Пошлина принята'
+      ].filter(Boolean),
       ...payload, text: '🧾 <b>Расчёт по декларации</b>\n\n' + payload.text
     });
     return { message_id: state.declarationCardId, from: { is_bot: true }, chat: { id: chatId } };
@@ -4896,6 +4911,7 @@ async function promptDeclarationFtsName(env, chatId, userId, state, workingMessa
         await canFillContract(env, userId)) markup.inline_keyboard.push([next.contractButton]);
     const card = {
       sourceId: next.declarationSourceId,
+      progress: next.declarationSourceId ? ['✓ Файл получен', '✓ Данные автомобиля распознаны'] : [],
       text: next.vehicle.type === 'catalog' ? '✅ Автомобиль найден. Подтвердите наименование.' : '✅ Документ распознан. Сверьте наименование с ФТС.',
       detailsTitle: 'Данные автомобиля',
       details: [
@@ -5023,6 +5039,8 @@ async function handleDeclarationReply(env, message) {
       }
       if (state.declarationRichCard) await sendStep({
         text: '⏳ Рассчитываю итог…',
+        progress: [state.declarationSourceId && '✓ Данные автомобиля распознаны',
+          '✓ Стоимость по перечню найдена', '✓ Пошлина принята', '✓ НДС принят'].filter(Boolean),
         detailsTitle: 'Принятые платежи',
         details: `Пошлина: ${formatCurrencyAmount(state.paidDuty, country.currency)}\nНДС: ${formatCurrencyAmount(amount, country.currency)}`
       });
