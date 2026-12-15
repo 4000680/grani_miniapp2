@@ -104,25 +104,29 @@ const initials = name => {
 const xmlEscape = text => String(text).replace(/[&<>]/g, char => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' })[char]);
 
 export function renderRbContract(template, fields, quote) {
-  const [day, month, year] = fields.contract_date.split('.');
+  const [day, month, year] = (fields.contract_date || '').split('.');
   const values = {
-    ...fields, contract_date: `«${day}» ${months[+month - 1]} ${year} г.`,
-    seller_initials: initials(fields.seller_name), buyer_initials: initials(fields.buyer_name),
-    price_rub: priceText(fields.price_rub), price_rub_words: rbAmountWords(+fields.price_rub),
-    price_byn: priceText(quote.amount), price_byn_words: rbAmountWords(quote.amount)
+    ...Object.fromEntries(Object.keys(labels).map(key => [key, fields[key]])),
+    contract_date: day ? `«${day}» ${months[+month - 1]} ${year} г.` : '',
+    seller_initials: fields.seller_name && initials(fields.seller_name),
+    buyer_initials: fields.buyer_name && initials(fields.buyer_name),
+    price_rub: fields.price_rub && priceText(fields.price_rub),
+    price_rub_words: fields.price_rub && rbAmountWords(+fields.price_rub),
+    price_byn: quote ? priceText(quote.amount) : '',
+    price_byn_words: quote ? rbAmountWords(quote.amount) : ''
   };
   const files = unzipSync(template);
   const part = 'word/document.xml';
   let vinCells = 0;
   let placeholders = 0;
   const xml = strFromU8(files[part]).replace(/\{\{([a-z_]+)\}\}/g, (_, key) => {
-    if (!Object.hasOwn(values, key) || !values[key]) throw new Error('TEMPLATE');
+    if (!Object.hasOwn(values, key)) throw new Error('TEMPLATE');
     placeholders++;
-    return xmlEscape(values[key]);
+    return xmlEscape(values[key] || '________');
   }).replace(/<w:sdt>(?:(?!<\/w:sdt>)[\s\S])*?<\/w:sdt>/g, control => {
     const tag = control.match(/<w:tag w:val="vin_(\d{2})"\/>/);
     if (!tag) return control;
-    const digit = fields.vin[Number(tag[1]) - 1];
+    const digit = fields.vin ? fields.vin[Number(tag[1]) - 1] : ' ';
     if (!digit || !control.includes('<w:t xml:space="preserve">X</w:t>')) throw new Error('TEMPLATE');
     vinCells++;
     return control.replace('>X</w:t>', `>${digit}</w:t>`);
@@ -271,14 +275,18 @@ export function showRbHome(show, send, env, userId, draft, note = '') {
     missing.length || hasConflicts ? 'Для ручного ввода отправьте «Название поля: значение», каждое поле с новой строки. Например, «Дата: 13.12.2025» и «Стоимость: 1 500 000».' : '',
     ...Object.entries(labels).map(([key, label]) => `${label}: ${draft.fields[key] || '—'}${conflicts[key] ? ` · из файла: ${conflicts[key].slice(0, 40)}` : ''}`),
     missing.length ? `Осталось заполнить полей: ${missing.length}.` : '',
-    hasConflicts ? 'Есть расхождения. Пришлите название поля и верное значение.' : ''
+    hasConflicts ? 'Есть расхождения. Пришлите верное значение или оставьте спорные поля пустыми в Word.' : ''
   ].filter(Boolean).join('\n'), [
-    ...(!missing.length && !hasConflicts ? [[button(draft, 'Проверить суммы', 'rb-quote')]] : []),
+    [button(draft, 'Получить договор', 'rb-quote')],
     [{ text: '← Договор', callback_data: 'contract:open' }, { text: 'Главное меню', callback_data: 'calc:result:menu' }]
   ], draft.preview);
 }
 
 const backRows = draft => [[button(draft, '← Назад', 'rb-back'), { text: 'Главное меню', callback_data: 'calc:result:menu' }]];
+
+function exportRbFields(draft) {
+  return Object.fromEntries(Object.entries(draft.fields).filter(([key]) => !draft.conflicts?.[key]));
+}
 
 export async function rbCallback({ show, send, env, userId, draft, store, action, cleanup }) {
   if (!['rb-home', 'rb-input', 'rb-upload', 'rb-review'].includes(draft.stage)) return;
@@ -292,30 +300,52 @@ export async function rbCallback({ show, send, env, userId, draft, store, action
       await store.claimContractDraft(draft.id, 'rb-refreshing', 'rb-home');
     }
     return;
-  } else if (verb === 'quote' && draft.stage === 'rb-home' && Object.keys(labels).every(key => draft.fields[key]) && !Object.keys(draft.conflicts || {}).length) {
+  } else if (verb === 'quote' && draft.stage === 'rb-home') {
     if (!await store.claimContractDraft(draft.id, 'rb-home', 'rb-working')) return;
-    let quote;
-    try { quote = await quoteRbAmount(draft.fields); } catch (error) {
-      if (!await store.claimContractDraft(draft.id, 'rb-working', 'rb-home')) return;
-      const note = error?.message === 'AMOUNT' ? 'После округления сумма вне допустимого диапазона. Проверьте стоимость.'
-        : 'Не удалось получить курс НБРБ на дату договора. Проверьте дату или попробуйте снова.';
-      draft = await showRbHome(show, send, env, userId, draft, note);
-      await store.updateContractDraft(draft);
-      return;
+    try {
+      const current = await store.getContractDraft();
+      if (current?.id !== draft.id) return;
+      const fields = exportRbFields(current);
+      const missing = Object.keys(labels).filter(key => !fields[key]).length;
+      let quote = null;
+      let rateNote = 'Для пересчёта в BYN нужны дата договора и стоимость в RUB.';
+      if (fields.contract_date && fields.price_rub) {
+        try {
+          quote = await quoteRbAmount(fields);
+        } catch (error) {
+          rateNote = error?.message === 'AMOUNT'
+            ? 'Сумма после округления вне допустимого диапазона.'
+            : 'Не удалось получить курс НБРБ на дату договора.';
+        }
+      }
+      if (!await store.claimContractDraft(draft.id, 'rb-working', 'rb-refreshing')) return;
+      const review = await show(send, env, userId, { ...current, stage: 'rb-review', quote }, [
+        fields.contract_date ? `ДКП РБ от ${fields.contract_date}` : 'ДКП РБ',
+        fields.price_rub ? `ДКП: ${priceText(fields.price_rub)} RUB` : '',
+        quote ? `ДКП и комиссия: ${priceText(quote.amount)} BYN после округления до 1 000 BYN` : `${rateNote} Поля суммы в BYN останутся пустыми.`,
+        quote ? `Курс НБРБ: ${quote.scale} RUB = ${quote.rate} BYN` : '',
+        missing ? `Полей для ручного заполнения в Word: ${missing}. Спорные значения тоже оставлены пустыми.` : ''
+      ].filter(Boolean).join('\n'), [[button(draft, 'Подтвердить и получить Word', 'rb-confirm')], ...backRows(draft)], current.preview);
+      await store.updateContractDraft(review);
+    } finally {
+      if (!await store.claimContractDraft(draft.id, 'rb-working', 'rb-home')) {
+        await store.claimContractDraft(draft.id, 'rb-refreshing', 'rb-home');
+      }
     }
-    if (!await store.claimContractDraft(draft.id, 'rb-working', 'rb-review')) return;
-    draft = await show(send, env, userId, { ...draft, stage: 'rb-review', quote },
-      `ДКП РБ от ${draft.fields.contract_date}\nДКП: ${priceText(draft.fields.price_rub)} RUB\nДКП и комиссия: ${priceText(quote.amount)} BYN после округления до 1 000 BYN\nКурс НБРБ: ${quote.scale} RUB = ${quote.rate} BYN`,
-      [[button(draft, 'Подтвердить и получить Word', 'rb-confirm')], ...backRows(draft)], draft.preview);
-  } else if (verb === 'confirm' && draft.stage === 'rb-review' && draft.quote) {
+    return;
+  } else if (verb === 'confirm' && draft.stage === 'rb-review') {
     if (!await store.claimContractDraft(draft.id, 'rb-review', 'rb-working')) return;
     try {
-      const word = renderRbContract(await loadTemplate(env), draft.fields, draft.quote);
+      const current = await store.getContractDraft();
+      if (current?.id !== draft.id) return;
+      const fields = exportRbFields(current);
+      const word = renderRbContract(await loadTemplate(env), fields, current.quote);
+      const partial = !current.quote || Object.keys(labels).some(key => !fields[key]);
       if (!await store.claimContractDraft(draft.id, 'rb-working', 'rb-sending')) return;
       const body = new FormData();
       body.set('chat_id', String(userId));
       body.set('document', new Blob([word], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), 'ДКП РБ.docx');
-      body.set('caption', 'Договор комиссии, договор купли-продажи и акт к ДКП.');
+      body.set('caption', partial ? 'ДКП РБ. Оставшиеся поля можно заполнить в Word.' : 'Договор комиссии, договор купли-продажи и акт к ДКП.');
       body.set('reply_markup', JSON.stringify({ inline_keyboard: [[{ text: '← Договор', callback_data: 'contract:open' },
         { text: 'Главное меню', callback_data: 'calc:result:menu' }]] }));
       await send(env, 'sendDocument', body);
@@ -329,8 +359,7 @@ export async function rbCallback({ show, send, env, userId, draft, store, action
     const completed = await store.clearContractDraft(draft.id);
     if (completed) await cleanup(send, env, userId, completed);
     return;
-  } else return;
-  await store.updateContractDraft(draft);
+  }
 }
 
 const identityFields = {
@@ -378,6 +407,9 @@ export async function rbMessage({ show, send, env, userId, draft, store, tell, m
   if (!upload && !message.text) return tell('Пришлите фото, PDF или значения полей текстом.');
   if (['rb-working', 'rb-refreshing', 'rb-sending'].includes(draft.stage)) {
     return tell('Бот ещё обрабатывает предыдущий запрос. Дождитесь результата и отправьте это сообщение снова.');
+  }
+  if (!upload && draft.stage === 'rb-home' && /^получить договор[.!]?$/iu.test(message.text.trim())) {
+    return rbCallback({ show, send, env, userId, draft, store, action: 'rb-quote' });
   }
   const manual = upload ? null : parseRbInput(message.text, draft.stage === 'rb-input' ? groups[draft.rbGroup] : null);
   if (manual?.error) return tell(manual.error);
