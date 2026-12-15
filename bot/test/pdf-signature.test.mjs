@@ -75,10 +75,10 @@ test('signature status is separate from recognition in both document result form
     const v={type,brand:'TEST',model:'CAR',year:2025,category:'M1',totalKw:184,ccm:1997,textLayerRepaired:true,
       signatureCheck:{status:'integrity-only',selfIssued:true}};
     const text=context.formatDocumentResult(v,[]);
-    assert.match(text,/Электронная подпись/);assert.match(text,/самовыданный/);assert.match(text,/сверка с оригиналом/);
+    assert.doesNotMatch(text,/Электронная подпись|самовыданный/);assert.match(text,/сверка с оригиналом/);
     assert.match(text,/1997 см³/);assert.match(text,/184 кВт/);
-    assert.match(context.declarationVehicleLines(v).join('\n'),/подлинность документа не подтверждены/);
-    assert.match(context.documentAgePrompt(v),/Электронная подпись/);
+    assert.doesNotMatch(context.declarationVehicleLines(v).join('\n'),/Электронная подпись/);
+    assert.doesNotMatch(context.documentAgePrompt(v),/Электронная подпись/);
   }
 });
 

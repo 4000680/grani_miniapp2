@@ -21,23 +21,22 @@ test('payment QR sends the supplied image with payer instructions and keeps the 
  assert.match(PAYMENT_QR_PAYLOAD,/Purpose=Внесение авансовых платежей/);
  assert.doesNotMatch(PAYMENT_QR_PAYLOAD,/\|(?:Sum|PayerINN)=/);
 });
-test('text details contain every field from the supplied QR and no placeholders',()=>{
- const block=source.slice(source.indexOf('  payment_details: {'),source.indexOf('  sbkts: {'));
- for(const field of PAYMENT_QR_PAYLOAD.split('|').slice(1)) assert.ok(block.includes(field.split('=')[1]),field);
- assert.match(block,/ИНН заявителя/);assert.doesNotMatch(block,/будут добавлены/);
+test('payment details come from the Worker binding',()=>{
+ const block=source.slice(source.indexOf('  payment_details: {'),source.indexOf('  payment_qr: {'));
+ assert.match(block,/env\.FTS_PAYMENT_DETAILS/);
+ assert.doesNotMatch(block,/\b\d{9,}\b/);
 });
 
 test('requisites export is readable UTF-8 text with full details and safe document navigation',async()=>{
- const block=source.slice(source.indexOf('  payment_details: {'),source.indexOf('  payment_qr: {'));
- const text=JSON.parse(block.match(/text: ("[^\n]+")/)[1]);
+ const text='<b>ИНН заявителя</b>\nРеквизиты из настроек';
  const calls=[];
- const context=vm.createContext({SERVICES:{},FormData,Blob,INFO:{payment_details:{text}},
+ const context=vm.createContext({SERVICES:{},FormData,Blob,INFO:{payment_details:{text:env=>env.FTS_PAYMENT_DETAILS}},
  telegram:async(_env,method,data)=>{calls.push({method,data});return {message_id:3}},trackTemporaryMessage:async()=>{}});
  vm.runInContext(source.slice(source.indexOf('async function showInfo('),source.indexOf('async function showServices(')),context);
- await context.showInfo({}, {chat:{id:1},message_id:2},'payment_copy');
+ await context.showInfo({FTS_PAYMENT_DETAILS:text}, {chat:{id:1},message_id:2},'payment_copy');
  assert.equal(calls[0].method,'sendDocument');
  const file=calls[0].data.get('document');assert.equal(file.name,'rekvizity-fts.txt');
- const content=await file.text();assert.match(content,/ИНН заявителя/);assert.match(content,/03100643000000019502/);
+ const content=await file.text();assert.match(content,/ИНН заявителя/);assert.match(content,/Реквизиты из настроек/);
  assert.doesNotMatch(content,/<b>|Основание платежа|Номер документа|Дата документа/);
  assert.deepEqual(JSON.parse(calls[0].data.get('reply_markup')).inline_keyboard.flat().map(x=>x.callback_data),['paymentnav:details','paymentnav:menu']);
 });

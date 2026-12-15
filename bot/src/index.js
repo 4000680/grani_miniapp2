@@ -7,7 +7,7 @@ import { canTestPassportOcr, closePassportOcrTest, handlePassportOcrCallback, ha
 import { canFillContract, closeContractDraft, handleContractCallback, handleContractMessage, offerContractFromApplicant, offerContractFromEpts, offerContractFromSbkts } from './contract-flow.js';
 import { canUseBlueInk } from './blue-ink-access.js';
 import { handleBlueInkCallback, handleBlueInkUpload } from './blue-ink.js';
-import { reportBotIncident, monitorBotOperation, pollBotMonitoring, listBotIncidents, incidentText } from './bot-monitoring.js';
+import { reportBotIncident, monitorBotOperation, pollBotMonitoring, listBotIncidents, incidentText, vehicleFileContext } from './bot-monitoring.js';
 import { createDocumentTask } from './document-task.js';
 import { canCheckSignature, setSignatureAccess, filterSignatureState } from './signature-access.js';
 import { canCheckFts, setFtsAccess } from './fts-access.js';
@@ -218,7 +218,7 @@ const INFO = {
   },
   payment_details: {
     title: '💳 <b>Реквизиты</b>',
-    text: "Укажите сумму и <b>ИНН заявителя — плательщика утилизационного сбора</b>. В случае ошибки деньги будет сложно вернуть.\n\nПолучатель: Межрегиональное операционное УФК (ФТС России)\nИНН получателя: 7730176610\nКПП получателя: 773001001\nКазначейский счёт: 03100643000000019502\nБанк получателя: Операционный департамент Банка России//Межрегиональное операционное УФК г. Москва\nБИК: 024501901\nЕдиный казначейский счёт: 40102810045370000002\nКБК: 15301061301010000510\nОКТМО: 45328000\nСтатус плательщика: 16\nКод таможенного органа (поле 107): 10000010\nНазначение платежа: Внесение авансовых платежей"
+    text: env => env.FTS_PAYMENT_DETAILS || 'Реквизиты временно недоступны. Оплатить можно через личный кабинет ФТС.'
   },
   payment_qr: {
     title: '📷 <b>QR-код</b>',
@@ -733,7 +733,6 @@ function formatPeniCompact(cases, deadline, target) {
 function documentAgePrompt(vehicle) {
   return [
     '📅 <b>Уточните возраст автомобиля</b>',
-    ...(vehicle.signatureCheck ? [signatureStatusText(vehicle.signatureCheck)] : []),
     '',
     `<b>Год выпуска:</b> ${vehicle.year}`,
     'Возраст автомобиля для расчёта определяется по месяцу выпуска. В документе месяц не указан, поэтому я не могу точно определить возраст.',
@@ -773,12 +772,22 @@ function cargoTypePrompt(vehicle, candidates, declarationMode = false) {
   };
 }
 
-function sbktsScanNotice(vehicle) {
-  return [
-    '⚠️ Данные распознаны по скану. Сверьте их с оригиналом перед оплатой.',
-    vehicle?.aiPdf ? 'ЭП: проверка подписи при резервном распознавании не завершена.'
-      : 'ЭП: для проверки нужен исходный подписанный электронный PDF.'
-  ];
+function sbktsScanNotice() {
+  return ['⚠️ Данные распознаны по скану. Сверьте их с оригиналом перед оплатой.'];
+}
+
+async function separateDocumentSignature(env, message, status, vehicle) {
+  const chatId = message.chat.id;
+  const userId = message.from?.id || chatId;
+  const text = vehicle.signatureCheck ? signatureStatusText(vehicle.signatureCheck)
+    : vehicle.aiPdf ? 'ЭП: проверку подписи при резервном распознавании не удалось завершить.'
+      : 'ЭП: для проверки нужен исходный подписанный электронный PDF.';
+  await telegram(env, 'sendMessage', { chat_id: chatId, text });
+  const next = await telegram(env, 'sendMessage', { chat_id: chatId, text: '📄 Готовлю результат…' });
+  await releaseTemporaryMessage(env, userId, status.message_id).catch(() => null);
+  await deleteBotMessage(env, chatId, status.message_id);
+  await trackTemporaryMessage(env, userId, next.message_id).catch(() => null);
+  return next;
 }
 
 function formatDocumentResult(vehicle, util, deadline = null, target = todayUtc(), calculationYear = todayUtc().getUTCFullYear()) {
@@ -792,8 +801,7 @@ function formatDocumentResult(vehicle, util, deadline = null, target = todayUtc(
     `<b>Категория:</b> ${escapeHtml(vehicle.category)}`,
     `<b>Год ставок:</b> ${calculationYear}`,
   ];
-  if (vehicle.scanRecognized) lines.push(...sbktsScanNotice(vehicle));
-  else if (vehicle.signatureCheck) lines.push('', signatureStatusText(vehicle.signatureCheck));
+  if (vehicle.scanRecognized) lines.push(...sbktsScanNotice());
   if (vehicle.textLayerRepaired) lines.push('⚠️ Обнаружены особенности текстового слоя. Данные восстановлены — требуется сверка с оригиналом.');
   if (!isCargo && vehicle.hybridType && vehicle.hybridType !== 'combustion') {
     lines.push(`<b>Тип гибрида:</b> ${escapeHtml(hybridTypeLabel(vehicle.hybridType))}`);
@@ -1338,10 +1346,21 @@ function controlledDocumentError(error) {
   return new DocumentProcessingError('CALCULATION_ERROR', error?.message || String(error), error, error?.details);
 }
 
-function documentErrorText(error) {
+function isVehicleDocumentInputIssue(code) {
+  return ['SCAN_TYPE', 'SCAN_FIELDS', 'SCAN_FILE', 'PDF_NO_TEXT', 'DOCUMENT_TYPE_NOT_DETECTED',
+    'SBKTS_FIELDS_NOT_READABLE', 'ENGINE_VOLUME_NOT_DETECTED', 'ENGINE_POWER_NOT_DETECTED',
+    'HYBRID_TYPE_NOT_DETECTED', 'ELECTRIC_30MIN_POWER_NOT_DETECTED', 'POWER_DATA_AMBIGUOUS'].includes(code);
+}
+
+function documentErrorText(error, attachment) {
   const controlled = controlledDocumentError(error);
-  const signature = controlled.details?.signatureCheck;
-  return `Не удалось обработать документ: ${escapeHtml(controlled.message)}.${signature ? `\n\n${signatureStatusText(signature)}` : ''}`;
+  const context = vehicleFileContext(attachment, controlled.details?.vehicle?.type);
+  const message = {
+    PDF_NO_TEXT: 'В PDF не найден текстовый слой. Пришлите оригинал СБКТС или выписку ЭПТС с читаемым текстом.',
+    DOCUMENT_TYPE_NOT_DETECTED: 'По содержимому не удалось подтвердить, что это СБКТС или выписка ЭПТС. Проверьте тип документа и пришлите исходный PDF.',
+    SBKTS_FIELDS_NOT_READABLE: 'Распознано СБКТС, но не удалось прочитать категорию, год выпуска или массу. Проверьте, что загружены все страницы.'
+  }[controlled.code] || controlled.message;
+  return ['Не удалось обработать документ.', context, message].filter(Boolean).map(escapeHtml).join('\n');
 }
 
 async function sendIssueDatePrompt(env, chatId, cases, notice = '') {
@@ -3759,7 +3778,6 @@ function documentVolumePrompt(vehicle, invalid = false) {
     `Категория: ${escapeHtml(vehicle.category)}`,
     `Мощность ДВС: ${formatKw(vehicle.combustionKw)}`
   ];
-  if (vehicle.signatureCheck) lines.push('', signatureStatusText(vehicle.signatureCheck));
   if (vehicle.electricKw?.length) lines.push(`30-минутная мощность электромоторов: ${vehicle.electricKw.map(formatKw).join(' + ')}`);
   lines.push(`Расчётная мощность: ${formatPower(vehicle.totalKw)}`, '',
     invalid ? 'Введите точный объём целым числом в см³, например: 1997.' : 'Не удалось прочитать объём двигателя. Введите точный объём из СБКТС в см³, например: 1997.',
@@ -3797,6 +3815,9 @@ async function finishDocumentCalculation(env, message, status, declarationState,
     try { await createDocumentTask(1000).run('запись статистики документа', () => recordDocumentType(env.ANALYTICS_DB, message.from?.id, vehicle.type === 'sbkts' ? 'sbkts' : 'epts')); }
     catch (error) { console.error('Analytics document tracking failed', error); }
   }
+  if (vehicle.signatureCheck || vehicle.signatureUnavailable) {
+    status = await separateDocumentSignature(env, message, status, vehicle);
+  }
   if (declarationState?.mode === 'declaration') {
     if (util.length > 1) {
       await setCustomsState(env, userId, {
@@ -3820,29 +3841,40 @@ async function finishDocumentCalculation(env, message, status, declarationState,
   await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: status.message_id,
     text: result, parse_mode: 'HTML', reply_markup: calculationResultKeyboard(todayUtc().getUTCFullYear() < 2027) });
   await saveApplication(env, message.from?.id, applicationFromVehicle(vehicle, util), result, 'HTML');
-  await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id, declarationState?.contractButton).catch(() => null);
   await releaseTemporaryMessage(env, userId, status.message_id);
   if (!vehicle.issueDate) await sendIssueDatePrompt(env, message.chat.id, cases);
+  await sendDocumentIdentity(env, message.chat.id, vehicle, message.message_id, declarationState?.contractButton).catch(() => null);
   await saveUtilYearContext(env, userId, vehicle, deadline);
 }
 
 async function resolveDocumentClarification(env, message, status, declarationState, controlled) {
   const userId = message.from?.id || message.chat.id;
   if (controlled.code === 'ENGINE_VOLUME_NOT_DETECTED' && controlled.details?.vehicle?.type === 'sbkts') {
+    const vehicle = { ...controlled.details.vehicle };
+    if (vehicle.signatureCheck || vehicle.signatureUnavailable) {
+      status = await separateDocumentSignature(env, message, status, vehicle);
+      delete vehicle.signatureCheck;
+      delete vehicle.signatureUnavailable;
+    }
     await setCustomsState(env, userId, {
       ...(declarationState?.mode === 'declaration' ? declarationState : { mode: 'util' }),
-      stage: 'document-volume', vehicle: controlled.details.vehicle,
+      stage: 'document-volume', vehicle,
       sourceMessageId: message.message_id
     });
     await telegram(env, 'editMessageText', {
       chat_id: message.chat.id, message_id: status.message_id,
-      text: documentVolumePrompt(controlled.details.vehicle), parse_mode: 'HTML',
+      text: documentVolumePrompt(vehicle), parse_mode: 'HTML',
       reply_markup: documentUploadKeyboard()
     });
     return true;
   }
   if (controlled.code === 'CARGO_TYPE_REQUIRED' && controlled.details?.vehicle && controlled.details?.candidates?.length) {
-    const vehicle = controlled.details.vehicle;
+    const vehicle = { ...controlled.details.vehicle };
+    if (vehicle.signatureCheck || vehicle.signatureUnavailable) {
+      status = await separateDocumentSignature(env, message, status, vehicle);
+      delete vehicle.signatureCheck;
+      delete vehicle.signatureUnavailable;
+    }
     const mode = declarationState?.mode === 'declaration' ? 'declaration' : 'util';
     await setCustomsState(env, userId, {
       ...(mode === 'declaration' ? declarationState : {}), mode, stage: 'cargo-type', vehicle,
@@ -3898,6 +3930,7 @@ async function runSbktsScan(env, message, card, offer, declarationState, budget 
     reply_markup: { inline_keyboard: [] }
   });
   let stage = 'скачивание PDF из Telegram';
+  let documentType;
   try {
     const task = createDocumentTask(budget);
     const bytes = await downloadTelegramDocument(env, offer.media, task);
@@ -3905,8 +3938,10 @@ async function runSbktsScan(env, message, card, offer, declarationState, budget 
     stage = 'распознавание скана СБКТС в GPT';
     const { vehicle, applicant } = await task.run(stage, signal =>
       recognizeSbktsScan(env, bytes, offer.media.mimeType, signal, { includeApplicant }));
+    documentType = vehicle.type;
     stage = 'расчёт по данным скана';
     if (offer.media.mimeType === 'application/pdf') vehicle.aiPdf = true;
+    if (await canCheckSignature(env, userId).catch(() => false)) vehicle.signatureUnavailable = true;
     if (['N1', 'N1G', 'N2', 'N3'].includes(vehicle.category) && !vehicle.maxMass) {
       throw new SbktsScanError('SCAN_FIELDS', 'Не удалось прочитать технически допустимую максимальную массу. Проверьте, что загружены все страницы СБКТС.');
     }
@@ -3929,10 +3964,12 @@ async function runSbktsScan(env, message, card, offer, declarationState, budget 
     else if (['ENGINE_POWER_NOT_DETECTED', 'HYBRID_TYPE_NOT_DETECTED', 'ELECTRIC_30MIN_POWER_NOT_DETECTED'].includes(controlled.code)) {
       detail = controlled.message + '. Проверьте, что загружены все страницы СБКТС.';
     }
-    await reportBotIncident(env, { section: 'sbkts_scan', userId, code, stage: error.documentStage || stage });
+    if (!isVehicleDocumentInputIssue(scanError ? code : controlled.code)) {
+      await reportBotIncident(env, { section: 'sbkts_scan', userId, code, stage: error.documentStage || stage, attachment: offer.media, documentType });
+    }
     await telegram(env, 'editMessageText', {
       chat_id: userId, message_id: card.message_id,
-      text: `${detail}\nКод: ${code}`,
+      text: [vehicleFileContext(offer.media, documentType), detail, `Код: ${code}`].filter(Boolean).join('\n'),
       reply_markup: documentErrorKeyboard()
     });
   }
@@ -3958,7 +3995,7 @@ async function handleDocument(env, message) {
     await cleanupTemporaryMessages(env, userId, message.chat.id);
     const sent = await telegram(env, 'sendMessage', {
       chat_id: message.chat.id,
-      text: 'Файл больше 20 МБ. Telegram не позволяет боту скачать такой документ.',
+      text: `${vehicleFileContext(document)}\nФайл превышает лимит бота в 20 МБ. Пришлите исходный PDF меньшего размера.`,
       reply_markup: documentErrorKeyboard()
     });
     await trackTemporaryMessage(env, userId, sent.message_id);
@@ -3968,7 +4005,7 @@ async function handleDocument(env, message) {
   const declarationState = await getCustomsState(env, userId);
   await cleanupTemporaryMessages(env, userId, message.chat.id);
   await telegram(env, 'sendChatAction', { chat_id: message.chat.id, action: 'typing' });
-  const status = await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: declarationState?.mode === 'declaration' ? '📄 Читаю документ для расчёта по декларации…' : '📄 Читаю документ и рассчитываю утильсбор…' });
+  let status = await telegram(env, 'sendMessage', { chat_id: message.chat.id, text: declarationState?.mode === 'declaration' ? '📄 Читаю документ для расчёта по декларации…' : '📄 Читаю документ и рассчитываю утильсбор…' });
   let fallback = null;
   const media = env.OPENAI_API_KEY ? sbktsScanMedia(message) : null;
   if (media && message.chat.type === 'private' && message.from?.id === message.chat.id &&
@@ -4011,7 +4048,12 @@ async function handleDocument(env, message) {
       if (retryReading || !stillPending) return;
     }
     if (await resolveDocumentClarification(env, message, status, declarationState, controlled)) return;
-    await reportBotIncident(env, { section: 'document', userId, code: error.code === 'DOCUMENT_TIMEOUT' ? 'DOCUMENT_TIMEOUT' : 'DOCUMENT_ERROR', stage: error.documentStage });
+    if (!isVehicleDocumentInputIssue(controlled.code)) {
+      await reportBotIncident(env, { section: 'document', userId, code: error.code === 'DOCUMENT_TIMEOUT' ? 'DOCUMENT_TIMEOUT' : 'DOCUMENT_ERROR', stage: error.documentStage, attachment: document, documentType: controlled.details?.vehicle?.type });
+    }
+    if (controlled.details?.signatureCheck) {
+      status = await separateDocumentSignature(env, message, status, controlled.details);
+    }
     console.error('document_processing_error', JSON.stringify({
       documentType: 'sbkts-or-epts',
       code: error.code === 'DOCUMENT_TIMEOUT' ? error.code : controlled.code,
@@ -4021,7 +4063,7 @@ async function handleDocument(env, message) {
     await telegram(env, 'editMessageText', {
       chat_id: message.chat.id,
       message_id: status.message_id,
-      text: documentErrorText(controlled),
+      text: documentErrorText(controlled, document),
       parse_mode: 'HTML',
       reply_markup: documentErrorKeyboard()
     });
@@ -4113,7 +4155,9 @@ async function handleGroupCalculation(env, query) {
     await sendDocumentIdentity(env, botMessage.chat.id, vehicle, sourceMessage.message_id).catch(() => null);
   } catch (error) {
     const controlled = controlledDocumentError(error);
-    await reportBotIncident(env, { section: 'group_document', userId: query.from?.id, code: error.code === 'DOCUMENT_TIMEOUT' ? 'DOCUMENT_TIMEOUT' : 'DOCUMENT_ERROR', stage: error.documentStage });
+    if (!isVehicleDocumentInputIssue(controlled.code)) {
+      await reportBotIncident(env, { section: 'group_document', userId: query.from?.id, code: error.code === 'DOCUMENT_TIMEOUT' ? 'DOCUMENT_TIMEOUT' : 'DOCUMENT_ERROR', stage: error.documentStage });
+    }
     console.error('group_document_processing_error', JSON.stringify({
       documentType: 'sbkts-or-epts',
       code: error.code === 'DOCUMENT_TIMEOUT' ? error.code : controlled.code,
@@ -4412,7 +4456,7 @@ async function showInfo(env, message, section) {
   if (section === 'payment_copy') {
     const form = new FormData();
     form.set('chat_id', String(message.chat.id));
-    form.set('document', new Blob([INFO.payment_details.text.replace(/<[^>]+>/g, '')], {type:'text/plain;charset=utf-8'}), 'rekvizity-fts.txt');
+    form.set('document', new Blob([INFO.payment_details.text(env).replace(/<[^>]+>/g, '')], {type:'text/plain;charset=utf-8'}), 'rekvizity-fts.txt');
     form.set('caption', 'Реквизиты ФТС. Файл можно переслать или открыть и скопировать текст целиком.');
     form.set('reply_markup', JSON.stringify({inline_keyboard:[[{text:'⬅️ Назад',callback_data:'paymentnav:details'},{text:'🏠 Главное меню',callback_data:'paymentnav:menu'}]]}));
     const sent = await telegram(env, 'sendDocument', form);
@@ -4557,7 +4601,6 @@ function declarationYearReferenceKeyboard() {
 function declarationVehicleLines(vehicle) {
   const maxMass = Number(vehicle.maxMass);
   return [
-    ...(vehicle.signatureCheck ? [signatureStatusText(vehicle.signatureCheck)] : []),
     ...(vehicle.textLayerRepaired ? ['⚠️ Данные восстановлены из текстового слоя — требуется сверка с оригиналом.'] : []),
     `<b>Автомобиль:</b> ${escapeHtml([vehicle.brand, vehicle.model].filter(Boolean).join(' ') || '—')}`,
     `<b>Год выпуска:</b> ${vehicle.year || '—'}`,
@@ -4573,7 +4616,7 @@ function declarationResultText(state, payment) {
     `✅ <b>Расчёт утильсбора по декларации · ставки ${payment.calculationYear} года</b>`,
     '',
     ...declarationVehicleLines(state.vehicle),
-    ...(state.vehicle.scanRecognized ? sbktsScanNotice(state.vehicle) : []),
+    ...(state.vehicle.scanRecognized ? sbktsScanNotice() : []),
     `<b>${state.ftsNameSource === 'document' ? 'Наименование подтверждено пользователем' : 'Наименование ФТС'}:</b> ${escapeHtml(state.ftsName)}`,
     `<b>Стоимость по перечню:</b> ${formatMoney(payment.price, true)}`,
     ...(state.priceName ? [`<b>Выбранное наименование в перечне:</b> ${escapeHtml(state.priceName)}`] : []),

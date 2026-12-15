@@ -184,7 +184,8 @@ test('a failed group calculation removes its working message without posting an 
   });
   const start = workerSource.indexOf('async function handleGroupCalculation');
   const end = workerSource.indexOf('async function closeBlueInkPrompt', start);
-  vm.runInContext(workerSource.slice(start, end), context);
+  const issue = workerSource.indexOf('function isVehicleDocumentInputIssue(');
+  vm.runInContext(workerSource.slice(issue, workerSource.indexOf('\n}', issue) + 2) + '\n' + workerSource.slice(start, end), context);
   await context.handleGroupCalculation({}, {
     message: { chat: { id: -10 }, message_id: 18, reply_to_message: { document: {} } }
   });

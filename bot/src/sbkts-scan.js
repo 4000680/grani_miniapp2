@@ -23,7 +23,7 @@ export function sbktsScanMedia(message) {
   const mimeType = attachment.mime_type || (message.photo?.length ? 'image/jpeg' :
     /\.pdf$/i.test(name) ? 'application/pdf' : /\.png$/i.test(name) ? 'image/png' : /\.jpe?g$/i.test(name) ? 'image/jpeg' : null);
   if (!['application/pdf', 'image/jpeg', 'image/png'].includes(mimeType)) return null;
-  return { file_id: attachment.file_id, mimeType };
+  return { file_id: attachment.file_id, mimeType, ...(Number.isSafeInteger(attachment.file_size) ? { file_size: attachment.file_size } : {}) };
 }
 
 function scanNumber(value, allowZero = false) {
@@ -36,7 +36,7 @@ function scanNumber(value, allowZero = false) {
 }
 
 export function vehicleFromSbktsScan(input) {
-  if (input?.isSbkts !== true) throw new SbktsScanError('SCAN_TYPE', 'Не удалось подтвердить, что в файле СБКТС.');
+  if (input?.isSbkts !== true) throw new SbktsScanError('SCAN_TYPE', 'По содержимому не удалось подтвердить, что это СБКТС. Проверьте тип документа и пришлите оригинал или полный скан всех страниц.');
   const field = key => typeof input[key] === 'string' ? input[key].trim().slice(0, 160) || null : null;
   const num = key => scanNumber(input[key]);
   const category = field('category')?.toUpperCase().replace(/^М/, 'M').replace(/\s/g, '').replace(/^M1G$/, 'M1');

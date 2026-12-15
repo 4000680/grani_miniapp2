@@ -42,6 +42,16 @@ async function schema(db) {
  return ready.get(db);
 }
 const bounded = fn => createDocumentTask(1200).run('мониторинг', fn);
+export function vehicleFileContext(attachment, documentType) {
+ if(!attachment)return '';
+ const mime = attachment.mimeType || attachment.mime_type;
+ const format = mime==='application/pdf' || /\.pdf$/i.test(attachment.file_name || '') ? 'PDF'
+  : mime==='image/jpeg' ? 'JPEG' : mime==='image/png' ? 'PNG' : 'формат не определён';
+ const bytes=attachment.file_size;
+ const size=Number.isSafeInteger(bytes) && bytes>0 ? `, ${(bytes/1048576).toFixed(1).replace('.',',')} МБ` : '';
+ const label=documentType==='sbkts'?'СБКТС':documentType==='epts'?'выписка ЭПТС':'тип документа не подтверждён';
+ return `Файл: ${format}${size} · ${label}`;
+}
 function safe(info) {
  return {section:Object.hasOwn(sections,info.section)?info.section:'update',
   userId:/^[1-9]\d{0,15}$/.test(String(info.userId||''))?String(info.userId):null,
@@ -58,12 +68,14 @@ export async function reportBotIncident(env, info) {
  try {await bounded(async()=>{
   const db=env.ANALYTICS_DB;await schema(db);
   const x=safe(info),now=Date.now();
+  const context=vehicleFileContext(info.attachment,info.documentType);
+  const stage=context ? `${x.stage}\n${context}` : x.stage;
   // Coalesce the same user's repeated error for five minutes. Never store raw
   // exception messages, URLs, tokens, document contents or identifiers.
   const id=info.operationId?`stalled:${info.operationId}`:[x.section,x.userId||'',x.code,x.stage,Math.floor(now/300000)].join(':');
   await db.prepare(`INSERT INTO bot_incidents(id,section,user_id,code,stage,first_at,last_at) VALUES(?,?,?,?,?,?,?)
-   ON CONFLICT(id) DO UPDATE SET occurrences=occurrences+1,last_at=excluded.last_at`)
-   .bind(id,x.section,x.userId,x.code,x.stage,now,now).run();
+   ON CONFLICT(id) DO UPDATE SET occurrences=occurrences+1,last_at=excluded.last_at,stage=excluded.stage`)
+   .bind(id,x.section,x.userId,x.code,stage,now,now).run();
  });return true;} catch {console.error('bot_monitoring_write_failed');return false;}
 }
 export async function monitorBotOperation(env, info, operation) {

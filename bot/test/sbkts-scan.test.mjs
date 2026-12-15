@@ -77,6 +77,7 @@ test('a scan offers the contract only with access and consumes each scan offer o
   };
   const context = vm.createContext({
     canUseSbktsScan: async () => allowed,
+    canCheckSignature: async () => false,
     applicationsStub: () => ({ async claimSbktsScanOffer() { const previous = offer; offer = null; return previous; } }),
     telegram: async () => {},
     getCustomsState: async () => null,
