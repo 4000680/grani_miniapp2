@@ -2,12 +2,13 @@ import { withTask } from './task-feed.js';
 const escape = value => String(value).replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 
-function renderButton(button, primary) {
+export function renderButton(button, primary, success = false) {
   const label = escape(button.text);
   if (button.callback_data) {
     const action = button.callback_data;
     let style = '';
-    if (button === primary) style = ' style="primary"';
+    if (success) style = ' style="success"';
+    else if (button === primary) style = ' style="primary"';
     else if (action.startsWith('declaration:back:') || action === 'declaration:result:year:back' || button.text.startsWith('← Назад')) style = ' style="link"';
     return `<tg-button type="callback_data" data="${escape(action)}"${style}>${label}</tg-button>`;
   }
