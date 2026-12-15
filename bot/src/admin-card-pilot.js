@@ -26,6 +26,26 @@ function brandedMenu(markup) {
   return { rich_message: { html }, reply_markup: { inline_keyboard: [] } };
 }
 
+function documentPreview(lines) {
+  const carIndex = lines.findIndex(line => plain(line).startsWith('Автомобиль:'));
+  const preview = carIndex >= 0 ? [lines.splice(carIndex, 1)[0]] : [];
+  let age = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = plain(lines[i]).trim();
+    if (/^(до 3 лет|старше 3 лет)$/.test(line)) age = line;
+    const match = /^(Утилизационный сбор|Коммерческий утилизационный сбор):\s*([\d\s,.]+₽)$/.exec(line);
+    if (!match || !age) continue;
+    const commercial = /^Коммерческая ставка:\s*([\d\s,.]+₽)$/.exec(plain(lines[i + 1] || '').trim());
+    if (match[1] === 'Утилизационный сбор' && commercial) {
+      preview.push(`<b>Льготный (${age}):</b> ${escape(match[2])}`);
+      preview.push(`<b>Коммерческий (${age}):</b> ${escape(commercial[1])}`);
+    } else {
+      preview.push(`<b>Коммерческий (${age}):</b> ${escape(match[2])}`);
+    }
+  }
+  return preview.length ? '<p>' + preview.join('<br>') + '</p>' : '';
+}
+
 function documentCard(html, markup) {
   const [title, ...lines] = html.split('\n');
   if (!/^✅ (СБКТС распознан|Выписка ЭПТС распознана)/.test(plain(title))) return null;
@@ -33,12 +53,13 @@ function documentCard(html, markup) {
   const copy = buttons.flat().find(b => b.copy_text && b.text === '⧉');
   const identityIndex = copy ? lines.findIndex(line => plain(line) === copy.copy_text.text) : -1;
   const identity = identityIndex >= 0 ? '<p>' + lines.splice(identityIndex, 1)[0] + ' ' + renderButton(copy) + '</p>' : '';
+  const preview = documentPreview(lines);
   // Telegram iOS can render later paragraphs outside a collapsed rich quote.
   // Keep the entire calculation in one paragraph, with line breaks only.
   const body = lines.join('\n').trim().replace(/\n\s*\n/g, '\n').replaceAll('\n', '<br>');
   const actions = buttons.map(row => row.filter(b => identityIndex < 0 || b !== copy)).filter(row => row.length).map(row =>
     '<tg-button-row>' + row.map(b => renderButton(b)).join('') + '</tg-button-row>').join('');
-  return { rich_message: { html: '<p>' + title + '</p>' + identity +
+  return { rich_message: { html: '<p>' + title + '</p>' + identity + preview +
       (body ? '<blockquote expandable><p>' + body + '</p></blockquote>' : '') + actions },
     reply_markup: { inline_keyboard: [] } };
 }
