@@ -12,7 +12,7 @@ function harness() {
     calls.push({ method, data });
     return { message_id: data.message_id || 10 };
   };
-  return { calls, store, send: (method, data) => sendAdminPilotCard({}, send, method, data, {}, store) };
+  return { calls, store, send: (method, data, menu) => sendAdminPilotCard({}, send, method, data, {}, store, menu) };
 }
 
 test('admin results keep details in an expandable quote and preserve callback text and actions', async () => {
@@ -36,4 +36,29 @@ test('the native reply keyboard stays as a standard Telegram message', async () 
   const data = { chat_id: 1, text: 'Быстрые кнопки', reply_markup: { keyboard: [[{ text: 'Работа' }]] } };
   await h.send('sendMessage', data);
   assert.deepEqual(h.calls, [{ method: 'sendMessage', data }]);
+});
+
+test('private menu preserves permissions, callbacks, app URL and neutral secondary actions', async () => {
+  for (const work of [true, false]) {
+    const h = harness();
+    const ids = ['menu:util', 'menu:declaration', 'customs:start', 'menu:services', 'info:contact', 'info:donate'];
+    if (work) ids.push('menu:work');
+    const rows = ids.map(callback_data => [{ text: 'Original', callback_data }]);
+    rows.push([{ text: 'App', web_app: { url: 'https://example.org/?a=1&b=2' } }]);
+    const data = { chat_id: 1, text: 'Menu', reply_markup: { inline_keyboard: rows } };
+    await h.send('sendMessage', data, true);
+    const html = h.calls[0].data.rich_message.html;
+    assert.equal(html.match(/ style=/g).length, 1);
+    assert.match(html, /data="menu:util" style="success"/);
+    assert.equal(html.includes('Работа'), work);
+    assert.match(html, /<details><summary>Дополнительно.*info:contact.*info:donate/);
+    assert.match(html, /a=1&amp;b=2/);
+    assert.deepEqual([...html.matchAll(/ data="([^"]+)"/g)].map(m => m[1]).sort(), ids.sort());
+    assert.deepEqual((await h.store.getAdminPilotCard(10)).reply_markup, data.reply_markup);
+    await h.send('sendMessage', data, false);
+    assert.doesNotMatch(h.calls[1].data.rich_message.html, /ГРАНИ/);
+    rows.push([{ text: 'Extra', callback_data: 'extra' }]);
+    await h.send('sendMessage', data, true);
+    assert.match(h.calls[2].data.rich_message.html, /data="extra"/);
+  }
 });

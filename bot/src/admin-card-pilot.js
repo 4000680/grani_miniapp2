@@ -1,11 +1,35 @@
-import { declarationCardPayload } from './declaration-card.js';
+import { declarationCardPayload, renderButton } from './declaration-card.js';
 import { isPermanentResultText } from './message-policy.js';
 
 const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const plain = text => text.replace(/<[^>]+>/g, '').replace(/&(?:lt|gt|amp|quot);/g, value =>
   ({ '&lt;': '<', '&gt;': '>', '&amp;': '&', '&quot;': '"' })[value]);
 
-export async function sendAdminPilotCard(env, send, method, data, options, store) {
+function brandedMenu(markup) {
+  const buttons = markup.inline_keyboard.flat();
+  const byId = new Map(buttons.map(b => [b.web_app ? 'app' : b.callback_data, b]));
+  const required = ['app', 'menu:util', 'menu:declaration', 'customs:start', 'menu:services', 'info:contact', 'info:donate'];
+  const work = byId.has('menu:work');
+  if (buttons.length !== required.length + Number(work) || !required.every(id => byId.has(id))) return null;
+
+  const button = (id, text) => renderButton({ ...byId.get(id), text }, null, id === 'menu:util');
+  const row = (...items) => '<tg-button-row>' + items.join('') + '</tg-button-row>';
+  const html = [
+    '<p><b>ГРАНИ</b><br>Таможенное оформление автомобилей</p>',
+    '<p><b>Для расчёта</b> отправьте СБКТС или выписку ЭПТС в PDF.<br><b>Для поиска по СЭП</b> напишите марку, модель и год выпуска.</p>',
+    row(button('menu:util', 'Рассчитать утильсбор')),
+    row(button('menu:declaration', 'По декларации'), button('customs:start', 'Таможня')),
+    row(button('menu:services', 'Документы'), work ? button('menu:work', 'Работа') : ''),
+    row(button('app', 'Открыть приложение')),
+    '<details><summary>Дополнительно</summary>',
+    row(button('info:contact', 'Поддержка')),
+    row(button('info:donate', 'Поддержать проект')),
+    '</details>'
+  ].join('');
+  return { rich_message: { html }, reply_markup: { inline_keyboard: [] } };
+}
+
+export async function sendAdminPilotCard(env, send, method, data, options, store, mainMenu = false) {
   const previous = await store.getAdminPilotCard(data.message_id);
   const markupOnly = method === 'editMessageReplyMarkup';
   const text = markupOnly ? previous?.text : data.text;
@@ -26,7 +50,7 @@ export async function sendAdminPilotCard(env, send, method, data, options, store
   try {
     const { text: _text, parse_mode: _mode, disable_web_page_preview: _preview, link_preview_options: _links, ...rest } = data;
     result = await send(env, method === 'sendMessage' ? 'sendRichMessage' : 'editMessageText',
-      { ...rest, ...declarationCardPayload(payload) }, options);
+      { ...rest, ...((mainMenu && brandedMenu(markup)) || declarationCardPayload(payload)) }, options);
   } catch (error) {
     if (error.telegramCode && error.telegramCode !== 400) throw error;
     if (/message is not modified/i.test(error.message)) throw error;

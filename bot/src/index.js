@@ -354,7 +354,7 @@ async function telegram(env, method, data, { signal } = {}) {
       !data?.rich_message && declarationPilotAllowed(env, chatId, chatId)) {
     const store = applicationsStub(env, chatId);
     if (store && (await store.getAdminCardPilot() || (data.message_id && await store.getAdminPilotCard(data.message_id)))) {
-      return sendAdminPilotCard(env, telegramRequest, method, data, { signal }, store);
+      return sendAdminPilotCard(env, telegramRequest, method, data, { signal }, store, data.text === MENU_TEXT || data.text === START_MENU_TEXT);
     }
   }
   return telegramRequest(env, method, data, { signal });
