@@ -23,8 +23,9 @@ function resultBlock(details, title, paragraphs) {
   const lines = details.trim().split('\n');
   const car = lines.findIndex(line => line.startsWith('<b>Автомобиль:</b>'));
   const preview = car >= 0 ? paragraphs(lines.splice(0, car + 1).join('\n')) : '';
-  return preview + '<details><summary>' + escape(title) + '</summary>' +
-    paragraphs(lines.join('\n')) + '</details>';
+  const body = lines.join('\n').trim().replace(/\n\s*\n/g, '\n').replaceAll('\n', '<br>');
+  return preview + (body ? '<blockquote expandable><p><b>' + escape(title) + '</b><br>' +
+    body + '</p></blockquote>' : '');
 }
 
 export function declarationCardPayload({ text, progress, foldBreakdown, details, detailsTitle = 'Подробности', reply_markup }, flat = false) {

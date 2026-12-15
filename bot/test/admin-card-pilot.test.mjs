@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { declarationCardPayload } from '../src/declaration-card.js';
 import assert from 'node:assert/strict';
 import { sendAdminPilotCard, restoreAdminPilotCallback } from '../src/admin-card-pilot.js';
 
@@ -81,6 +82,53 @@ test('document details collapse while identity, copy and actions stay visible af
     assert.equal(html.slice(quoteStart, quoteEnd), '<blockquote expandable><p>Подпись проверена<br>Мощность<br>Пени</p>');
     assert.doesNotMatch(html.slice(quoteStart, quoteEnd), /tg-button|VIN/);
     assert.match(html.slice(quoteEnd), /data="calc:result:menu"/);
+    assert.doesNotMatch(html, /<details>/);
+  }
+});
+
+test('document preview shows car and every actual tariff with age, retaining original breakdown', async () => {
+  for (const [title, rates, expected] of [
+    ['СБКТС распознан', '<b>до 3 лет</b>\n<b>Утилизационный сбор: 3 400 ₽</b>\nКоммерческая ставка: 800 800 ₽\n<b>старше 3 лет</b>\n<b>Утилизационный сбор: 5 200 ₽</b>\nКоммерческая ставка: 1 200 000 ₽',
+      ['Льготный (до 3 лет): 3 400 ₽', 'Коммерческий (до 3 лет): 800 800 ₽', 'Льготный (старше 3 лет): 5 200 ₽', 'Коммерческий (старше 3 лет): 1 200 000 ₽']],
+    ['Выписка ЭПТС распознана', '<b>до 3 лет</b>\n<b>Утилизационный сбор: 800 800 ₽</b>\n<i>Льготная ставка для личного пользования не применяется.</i>',
+      ['Коммерческий (до 3 лет): 800 800 ₽']],
+    ['СБКТС распознан', '<b>старше 3 лет</b>\n<b>Коммерческий утилизационный сбор: 950 000 ₽</b>\nСтавка: грузовой автомобиль;',
+      ['Коммерческий (старше 3 лет): 950 000 ₽']]
+  ]) {
+    const h = harness();
+    const text = '✅ <b>' + title + '</b>\n\nТестов / VIN\n\nПодпись проверена\n<b>Автомобиль:</b> TEST &amp; CO X1\n<b>Год выпуска:</b> 2026\n\n' + rates + '\n\nПени сегодня: 100 ₽';
+    const reply_markup = {inline_keyboard: [[{text:'⧉', copy_text:{text:'Тестов / VIN'}}], [{text:'Ход расчёта', web_app:{url:'https://example.org/task/1'}}]]};
+    await h.send('sendMessage', {chat_id:1, text, parse_mode:'HTML', reply_markup});
+    await h.send('editMessageReplyMarkup', {chat_id:1, message_id:10, reply_markup});
+    for (const call of h.calls) {
+      const html = call.data.rich_message.html;
+      const [preview, rest] = html.split('<blockquote expandable>');
+      assert.match(preview, /TEST &amp; CO X1/);
+      const visible = preview.replace(/<[^>]+>/g, '');
+      for (const value of expected) assert.ok(visible.includes(value), value);
+      assert.equal((visible.match(/(?:Льготный|Коммерческий) \(/g) || []).length, expected.length);
+      assert.ok(rest.startsWith('<p>Подпись проверена'));
+      assert.match(rest, /Пени сегодня: 100 ₽<\/p><\/blockquote>.*Ход расчёта/);
+    }
+  }
+});
+
+test('declaration final and next-year breakdown use a single expandable quote', () => {
+  for (const details of ['<b>VIN:</b> TESTVIN\n\n<b>Автомобиль:</b> TEST X1\nГод выпуска: 2026\n\nДоплата: 100 ₽', 'до 3 лет\n\nКоммерческий: 800 800 ₽']) {
+    const {rich_message:{html}} = declarationCardPayload({
+      text:'✅ Итог', foldBreakdown:true, detailsTitle:'Подробности · ставки', details,
+      reply_markup:{inline_keyboard:[[{text:'Новый расчёт', callback_data:'declaration:new'}]]}
+    });
+    const [preview, rest] = html.split('<blockquote expandable>');
+    assert.ok(rest, 'breakdown must be an expandable quote');
+    if (details.includes('TESTVIN')) {
+      assert.match(preview, /TESTVIN.*TEST X1/);
+      assert.match(rest, /Год выпуска: 2026<br>Доплата: 100 ₽/);
+    }
+    const [quote, after] = rest.split('</blockquote>');
+    assert.equal((quote.match(/<p>/g) || []).length, 1);
+    assert.ok(quote.startsWith('<p><b>Подробности · ставки</b><br>'));
+    assert.match(after, /data="declaration:new"/);
     assert.doesNotMatch(html, /<details>/);
   }
 });
