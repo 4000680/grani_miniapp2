@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import {calculateDeclarationPayment, DECLARATION_COUNTRIES} from '../src/declaration-flow.js';
 import {parseCurrencyAmount,convertCurrencyToRub} from '../src/customs-calculation.js';
+import {declarationCardPayload,editDeclarationCard} from '../src/declaration-card.js';
 
 const source=fs.readFileSync(new URL('../src/index.js',import.meta.url),'utf8');
 const vehicle={brand:'ACME',model:'AX12',category:'M1',year:2026,ccm:1998,totalKw:126,maxMass:2150,hybridType:'combustion'};
@@ -12,6 +13,7 @@ function harness(initial={}, env={}, { failResult = false } = {}) {
   const messages=[],saved=[],rates=[];
   const context=vm.createContext({
     DECLARATION_COUNTRIES,calculateDeclarationPayment,parseCurrencyAmount,convertCurrencyToRub,
+    declarationCardPayload,editDeclarationCard,releaseTemporaryMessage:async()=>{},
     getCustomsState:async()=>state,
     setCustomsState:async(_env,_id,next)=>{state=next;},
     telegram:async(_env,method,payload)=>{
@@ -28,9 +30,25 @@ function harness(initial={}, env={}, { failResult = false } = {}) {
   });
   vm.runInContext(source.slice(source.indexOf('function declarationKeyboard('),source.indexOf('async function sendCalculationStart(')),context);
   const callback=(data,message_id=1)=>context.handleDeclarationCallback(env, {data,from:{id:123},message:{chat:{id:123},message_id}});
-  const reply=text=>context.handleDeclarationReply(env, {text,from:{id:123},chat:{id:123}});
+  const reply=(text,message_id)=>context.handleDeclarationReply(env, {text,message_id,from:{id:123},chat:{id:123}});
   return {state:()=>state,messages,saved,rates,callback,reply};
 }
+test('rich pilot updates the same message through payments and keeps the final calculation there', async () => {
+  const h=harness({declarationCardId:51,declarationRichCard:true}, {ADMIN_ID:'123'});
+  await h.callback('declaration:country:KZ',51);
+  await h.reply('не число',60);
+  await h.reply('0',61);
+  await h.reply('0',62);
+  const edits = h.messages.filter(message=>message.method==='editMessageText');
+  assert.equal(edits.length,5);
+  assert.ok(edits.every(message=>message.message_id===51 && !message.text));
+  assert.match(edits[3].rich_message.html,/Рассчитываю итог/);
+  assert.match(edits[4].rich_message.html,/<details><summary>Подробности .+Доплата НДС/s);
+  assert.deepEqual(h.messages.filter(message=>message.method==='deleteMessage').map(message=>message.message_id),[61,62]);
+  assert.equal(h.messages.filter(message=>message.method==='sendMessage').length,0);
+  assert.equal(h.state().declarationResultId,51);
+  assert.equal(h.saved.length,1);
+});
 test('declaration pilot reuses the work card, sends a forwardable result, then deletes the source', async () => {
   const h=harness({declarationCardId:51,declarationSourceId:59}, {ADMIN_ID:'123'});
   await h.callback('declaration:country:KZ');

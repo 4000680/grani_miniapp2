@@ -1,5 +1,6 @@
 import { reportBotIncident } from './bot-monitoring.js';
 import { canCheckFts } from './fts-access.js';
+import { editDeclarationCard } from './declaration-card.js';
 
 const DAY = 86400000;
 const escape = value => String(value ?? 'не указано').slice(0, 300).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -66,7 +67,7 @@ export async function offerFtsCheck(env, message, vehicle, send, options = {}) {
   const id = await stub.saveFtsContext({ search, document: {
     type: vehicle.type, vin: vehicle.vin || null, body: vehicle.body || null, chassis: vehicle.chassis || null,
     model: [vehicle.brand, vehicle.model].filter(Boolean).join(' ')
-  }, createdAt: Date.now() });
+  }, createdAt: Date.now(), ...(options.pilotCard ? { pilotCard: { ...options.pilotCard, messageId: message.message_id } } : {}) });
   const existing = message.reply_markup?.inline_keyboard || [];
   const rows = [...existing];
   const contractIndex = options.contractButton
@@ -99,6 +100,8 @@ export async function handleFtsCallback(env, query, send) {
     await send(env, 'sendMessage', { chat_id: userId, text: !env.AVC_TOKEN ? 'Проверка ФТС ещё не настроена.' : 'Кнопка устарела. Загрузите документ заново.' });
     return true;
   }
+  const pilotCard = context.pilotCard;
+  if (pilotCard && (message.message_id !== pilotCard.messageId || !await isActiveFtsCard(env, userId, pilotCard))) return true;
   // One object per identifier serializes paid requests across all users/documents.
   const [field, value] = Object.entries(context.search)[0];
   const job = env.APPLICATIONS.getByName(`fts:${field}:${value}`);
@@ -120,22 +123,41 @@ export async function handleFtsCallback(env, query, send) {
   }
   let waiting;
   try {
-    waiting = await send(env, 'sendMessage', { chat_id: userId, text: 'Проверка запущена, ожидаем ответ.' });
-    if (!waiting?.message_id) throw new Error('FTS status message was not created');
+    if (pilotCard) await editDeclarationCard(env, send, userId, pilotCard.messageId, {
+      ...pilotCard, text: '⏳ Сверяю наименование с ФТС…', reply_markup: { inline_keyboard: remainingButtons }
+    });
+    else {
+      waiting = await send(env, 'sendMessage', { chat_id: userId, text: 'Проверка запущена, ожидаем ответ.' });
+      if (!waiting?.message_id) throw new Error('FTS status message was not created');
+    }
     const queued = await job.subscribeFts({ search: context.search, userId: String(userId), callbackId: query.id,
-      document: context.document, statusMessageId: waiting.message_id, contextId: id, retryKey });
-    if (queued === false) await send(env, 'editMessageText', {
+      document: context.document, statusMessageId: waiting?.message_id, contextId: id, retryKey, pilotCard });
+    if (queued === false && pilotCard) {
+      await editDeclarationCard(env, send, userId, pilotCard.messageId, {
+        ...pilotCard, text: 'Кнопка повтора устарела. Подтвердите наименование вручную или загрузите документ заново.'
+      });
+    } else if (queued === false) await send(env, 'editMessageText', {
       chat_id: userId, message_id: waiting.message_id,
       text: 'Эта кнопка повтора устарела. Используйте результат последней проверки ФТС.'
     });
   } catch {
     await reportBotIncident(env, { section: 'fts', userId, code: 'FTS_START_FAILED', stage: 'запуск проверки' });
-    await send(env, 'editMessageReplyMarkup', { chat_id: userId, message_id: message.message_id,
+    if (pilotCard && await isActiveFtsCard(env, userId, pilotCard)) {
+      await editDeclarationCard(env, send, userId, pilotCard.messageId, {
+        ...pilotCard, text: '🔴 Не удалось запустить проверку ФТС.', reply_markup: originalMarkup
+      });
+    } else if (!pilotCard) await send(env, 'editMessageReplyMarkup', { chat_id: userId, message_id: message.message_id,
       reply_markup: originalMarkup });
     if (waiting?.message_id) await send(env, 'editMessageText', { chat_id: userId, message_id: waiting.message_id,
       text: '🔴 Не удалось запустить проверку ФТС.', reply_markup: { inline_keyboard: [] } });
   }
   return true;
+}
+
+async function isActiveFtsCard(env, userId, card) {
+  const state = await env.APPLICATIONS.getByName(String(userId)).getCustomsState();
+  return state?.stage === 'fts-name' && state.declarationCardId === card.messageId &&
+    state.declarationSourceId === card.sourceId;
 }
 
 export function ftsResultMessages(result, document) {
@@ -219,6 +241,7 @@ export async function subscribeFts(storage, env, input) {
     if (!job.subscribers[key]) job.subscribers[key] = {
       userId: input.userId, document: input.document, statusMessageId: input.statusMessageId || null, delivered: false,
       contextId: input.contextId || null,
+      ...(input.pilotCard ? { pilotCard: input.pilotCard } : {}),
       cachedSourceErrorAt: job.state === 'done' && job.result?.code === 'SOURCE_ERROR' ? job.expiresAt - DAY : null
     };
     await tx.put('fts-job', job);
@@ -283,7 +306,23 @@ export async function runFtsAlarm(storage, env, send, fetcher = fetch) {
   }
   for (const [key, subscriber] of Object.entries(completed.subscribers)) {
     if (!subscriber.delivered) {
-      if (await canCheckFts(env, subscriber.userId)) {
+      if (subscriber.pilotCard) {
+        const card = subscriber.pilotCard;
+        if (await isActiveFtsCard(env, subscriber.userId, card)) {
+          const canCheck = await canCheckFts(env, subscriber.userId);
+          const rows = [...card.reply_markup.inline_keyboard];
+          if (canCheck && completed.retryKey && subscriber.contextId) rows.unshift([{
+            text: 'Повторить проверку ФТС', callback_data: `fts:retry:${subscriber.contextId}:${completed.retryKey}`
+          }]);
+          await editDeclarationCard(env, send, subscriber.userId, card.messageId, {
+            ...card, text: !canCheck ? 'Доступ к проверке ФТС отозван.'
+              : completed.result.code ? 'Проверка ФТС завершилась с ошибкой.' : '✅ Ответ ФТС получен. Подтвердите наименование.',
+            detailsTitle: canCheck ? 'Данные автомобиля и сверка ФТС' : card.detailsTitle,
+            details: [card.details, ...(canCheck ? ftsResultMessages(completed.result, subscriber.document) : [])].join('\n\n'),
+            reply_markup: { inline_keyboard: rows }
+          });
+        }
+      } else if (await canCheckFts(env, subscriber.userId)) {
         for (const text of ftsResultMessages(completed.result, subscriber.document)) {
           const retryButton = completed.retryKey && subscriber.contextId && {
             reply_markup: { inline_keyboard: [[{ text: 'Повторить проверку ФТС',
