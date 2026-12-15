@@ -31,13 +31,14 @@ function documentCard(html, markup) {
   if (!/^✅ (СБКТС распознан|Выписка ЭПТС распознана)/.test(plain(title))) return null;
   const buttons = markup.inline_keyboard;
   const copy = buttons.flat().find(b => b.copy_text && b.text === '⧉');
-  const body = lines.map(line => {
-    if (copy && plain(line) === copy.copy_text.text) return line + ' ' + renderButton(copy);
-    return line;
-  }).join('\n').trim().split(/\n\s*\n/).map(x => '<p>' + x.replaceAll('\n', '<br>') + '</p>').join('');
-  const actions = buttons.filter(row => row.length && !row.includes(copy)).map(row =>
+  const identityIndex = copy ? lines.findIndex(line => plain(line) === copy.copy_text.text) : -1;
+  const identity = identityIndex >= 0 ? '<p>' + lines.splice(identityIndex, 1)[0] + ' ' + renderButton(copy) + '</p>' : '';
+  const body = lines.join('\n').trim().split(/\n\s*\n/).filter(Boolean)
+    .map(x => '<p>' + x.replaceAll('\n', '<br>') + '</p>').join('');
+  const actions = buttons.map(row => row.filter(b => identityIndex < 0 || b !== copy)).filter(row => row.length).map(row =>
     '<tg-button-row>' + row.map(b => renderButton(b)).join('') + '</tg-button-row>').join('');
-  return { rich_message: { html: '<details><summary>' + title + '</summary>' + body + actions + '</details>' },
+  return { rich_message: { html: '<p>' + title + '</p>' + identity +
+      (body ? '<blockquote expandable>' + body + '</blockquote>' : '') + actions },
     reply_markup: { inline_keyboard: [] } };
 }
 
