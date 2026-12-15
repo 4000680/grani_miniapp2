@@ -1,3 +1,4 @@
+import { withTask } from './task-feed.js';
 const escape = value => String(value).replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 
@@ -32,11 +33,15 @@ export function declarationCardPayload({ text, progress, details, detailsTitle =
 }
 
 export async function editDeclarationCard(env, send, chatId, messageId, payload, { requireChange = false } = {}) {
+  const enhanced = await withTask(env, chatId, messageId, payload);
   try {
     return await send(env, 'editMessageText', {
-      chat_id: chatId, message_id: messageId, ...declarationCardPayload(payload)
+      chat_id: chatId, message_id: messageId, ...declarationCardPayload(enhanced)
     });
   } catch (error) {
+    if (enhanced !== payload && /BUTTON_TYPE_INVALID|BUTTON_URL_INVALID|can't parse/i.test(error.message)) {
+      return send(env, 'editMessageText', {chat_id: chatId, message_id: messageId, ...declarationCardPayload(payload)});
+    }
     if (requireChange || !/message is not modified/i.test(error.message)) throw error;
   }
 }

@@ -1,3 +1,4 @@
+import { taskPage } from './task-page.js';
 import { getWorkAccess, setWorkAccess } from './work-access.js';
 import { canUseSbktsScan, setSbktsScanAccess } from './sbkts-scan-access.js';
 import { recognizeSbktsScan, sbktsScanMedia, SbktsScanError } from './sbkts-scan.js';
@@ -5972,6 +5973,32 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     try {
+      if (url.pathname === '/task' && request.method === 'GET') {
+        return new Response(taskPage, {headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer'}});
+      }
+      if (url.pathname === '/api/task') {
+        const headers = {'Cache-Control':'private, no-store'};
+        const user = await authenticateMiniApp(request, env);
+        if (!user || !declarationPilotAllowed(env, user.id, user.id)) return new Response(null, {status:403, headers});
+        const id = Number(url.searchParams.get('id'));
+        const store = applicationsStub(env, user.id);
+        const task = Number.isSafeInteger(id) && id > 0 && await store.readTask(id);
+        if (!task) return new Response(null, {status:404, headers});
+        if (request.method === 'POST' && url.searchParams.get('new') === '1') {
+          const state = await getCustomsState(env, user.id);
+          if (state?.declarationResultId !== id || state.stage !== 'result') return new Response(null, {status:409, headers});
+          await sendDeclarationStart(env, user.id, user.id, {pilot:true});
+          return new Response(null, {status:204, headers});
+        }
+        if (request.method !== 'GET') return new Response(null, {status:405, headers});
+        const signature = await canCheckSignature(env, user.id).catch(() => false);
+        const fts = await canCheckFts(env, user.id).catch(() => false);
+        for (const step of task.steps) {
+          if (!signature) step.body = step.body.split('\n').filter(line => !/ЭП:|подпис|сертификат/i.test(line)).join('\n');
+          if (!fts && /ФТС/.test(step.title)) step.body = step.title;
+        }
+        return Response.json({...task, now:Date.now()}, {headers});
+      }
       if (url.pathname === '/api/website/fts') return handleWebsiteFts(request, env);
       const websiteCalculator = url.pathname.match(/^\/api\/website\/util\/(options|manual|document|declaration)$/);
       if (websiteCalculator) return handleWebsiteCalculator(request, websiteCalculator[1]);
