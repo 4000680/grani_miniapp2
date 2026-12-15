@@ -64,7 +64,8 @@ test('старт расчёта по декларации просит доку�
 test('нижняя кнопка Telegram по умолчанию открывает команды; пилот меняет её только в личном чате', () => {
   assert.match(source, /'setChatMenuButton', \{\s*menu_button: \{ type: 'commands' \}/);
   assert.match(source, /\{ command: 'menu', description: 'Главное меню' \}/);
-  assert.match(source, /'setChatMenuButton', \{\s*chat_id: chatId, menu_button: \{ type: 'web_app'/);
+  assert.match(source, /'setChatMenuButton', \{\s*chat_id: chatId, menu_button: \{ type: 'commands'/);
+  assert.match(source, /keyboard: \[\[\{ text: '🏠 Главное меню' \}, \{ text: '💼 Работа' \}\]\]/);
   assert.match(source, /if \(text === '\/test_declaration'\) return openDeclarationPilot/);
 });
 
