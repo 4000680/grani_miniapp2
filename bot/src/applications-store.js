@@ -1,3 +1,4 @@
+import { appendStep } from './task-feed.js';
 import { monitorBotOperation } from './bot-monitoring.js';
 import { DurableObject } from 'cloudflare:workers';
 import { subscribeFts, runFtsAlarm } from './fts.js';
@@ -309,6 +310,26 @@ export class ApplicationsStore extends DurableObject {
 
   async setAdminCardPilot(enabled) {
     await this.ctx.storage.put('admin-card-pilot', enabled);
+  }
+
+  async recordTaskStep(id, step) {
+    await this.ctx.storage.transaction(async tx => {
+      const tasks = await tx.get('declaration-tasks') || [];
+      const list = await tx.get('task:' + id) || [];
+      const steps = appendStep(list, step);
+      const others = tasks.filter(t => t.id !== id && step.at - t.updated < 86400000).slice(0, 5);
+      for (const old of tasks) if (old.id !== id && !others.includes(old)) await tx.delete('task:' + old.id);
+      await tx.put('task:' + id, steps);
+      await tx.put('declaration-tasks', [{id, at:steps[0].at, updated:step.at, title:step.title}, ...others]);
+    });
+  }
+
+  async readTask(id) {
+    const tasks = await this.ctx.storage.get('declaration-tasks') || [];
+    const recent = tasks.filter(t => Date.now() - t.updated < 86400000);
+    const task = recent.find(t => t.id === id);
+    if (!task) return null;
+    return {steps: await this.ctx.storage.get('task:' + id), history: recent};
   }
 
   async getAdminPilotCard(messageId) {
