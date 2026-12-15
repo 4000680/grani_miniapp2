@@ -40,8 +40,9 @@ export async function setSignatureAccess(env, actorId, userId, enabled) {
 
 export async function filterSignatureState(env, userId, state) {
   const vehicles = [state?.vehicle, state?.utilYearContext?.vehicle].filter(Boolean);
-  if (vehicles.some(vehicle => vehicle.signatureCheck) && !await canCheckSignature(env, userId)) {
+  if ((state?.declarationSignature || vehicles.some(vehicle => vehicle.signatureCheck)) && !await canCheckSignature(env, userId)) {
     for (const vehicle of vehicles) delete vehicle.signatureCheck;
+    delete state.declarationSignature;
   }
   return state;
 }
