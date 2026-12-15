@@ -47,11 +47,25 @@ test('rich pilot updates the same message through payments and keeps the final c
   assert.match(edits[3].rich_message.html,/Рассчитываю итог/);
   assert.match(edits[3].rich_message.html,/Стоимость по перечню найдена<br>✓ Пошлина принята<br>✓ НДС принят/);
   assert.match(edits[4].rich_message.html,/<tg-button type="copy_text"/);
-  assert.match(edits[4].rich_message.html,/<details><summary>Подробности .+Доплата НДС/s);
+  assert.match(edits[4].rich_message.html,/<blockquote expandable><p><b>Подробности .+Доплата НДС.+<\/blockquote>/s);
   assert.deepEqual(h.messages.filter(message=>message.method==='deleteMessage').map(message=>message.message_id),[61,62]);
   assert.equal(h.messages.filter(message=>message.method==='sendMessage').length,0);
   assert.equal(h.state().declarationResultId,51);
   assert.equal(h.saved.length,1);
+});
+
+test('declaration card colors the FTS and confirmation actions and renders Back as a link', () => {
+  const { rich_message } = declarationCardPayload({
+    text: 'Сверка с ФТС',
+    reply_markup: { inline_keyboard: [[
+      { text: 'Сверить с ФТС', callback_data: 'fts:check:fixture' },
+      { text: 'Подтверждаю', callback_data: 'declaration:fts:confirm' },
+      { text: '← Назад', callback_data: 'declaration:back:start' }
+    ]] }
+  });
+  assert.match(rich_message.html, /data="fts:check:fixture" style="primary"/);
+  assert.match(rich_message.html, /data="declaration:fts:confirm" style="success"/);
+  assert.match(rich_message.html, /data="declaration:back:start" style="link"/);
 });
 test('declaration pilot reuses the work card, sends a forwardable result, then deletes the source', async () => {
   const h=harness({declarationCardId:51,declarationSourceId:59}, {ADMIN_ID:'123'});
