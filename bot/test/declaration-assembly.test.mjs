@@ -7,14 +7,19 @@ import {parseCurrencyAmount,convertCurrencyToRub} from '../src/customs-calculati
 
 const source=fs.readFileSync(new URL('../src/index.js',import.meta.url),'utf8');
 const vehicle={brand:'ACME',model:'AX12',category:'M1',year:2026,ccm:1998,totalKw:126,maxMass:2150,hybridType:'combustion'};
-function harness(initial={}) {
+function harness(initial={}, env={}, { failResult = false } = {}) {
   let state={mode:'declaration',stage:'country',vehicle,priceRub:2000000,ftsName:'ACME AX12',...initial};
   const messages=[],saved=[],rates=[];
   const context=vm.createContext({
     DECLARATION_COUNTRIES,calculateDeclarationPayment,parseCurrencyAmount,convertCurrencyToRub,
     getCustomsState:async()=>state,
     setCustomsState:async(_env,_id,next)=>{state=next;},
-    telegram:async(_env,method,payload)=>{messages.push({method,...payload});return {message_id:messages.length};},
+    telegram:async(_env,method,payload)=>{
+      if (failResult && method === 'sendMessage' && payload.text.includes('<blockquote expandable>')) throw new Error('Temporary outage');
+      messages.push({method,...payload});return {message_id:messages.length};
+    },
+    discardWorkingCard:async(_env,message)=>messages.push({method:'discardWorkingCard',message_id:message.message_id}),
+    deleteBotMessage:async(_env,_chatId,id)=>messages.push({method:'deleteMessage',message_id:id}),
     trackTemporaryMessage:async()=>{},saveApplication:async(...args)=>saved.push(args),
     applicationFromVehicle:()=>({}),escapeHtml:String,formatMoney:String,
     formatCurrencyAmount:(value,code)=>`${value} ${code}`,formatPower:String,ageLabel:()=> 'до 3 лет',
@@ -22,10 +27,38 @@ function harness(initial={}) {
     cbrCurrencyRate:async code=>{rates.push(code);return {code,unitRate:2,nominal:1,value:2};}
   });
   vm.runInContext(source.slice(source.indexOf('function declarationKeyboard('),source.indexOf('async function sendCalculationStart(')),context);
-  const callback=data=>context.handleDeclarationCallback({}, {data,from:{id:123},message:{chat:{id:123},message_id:1}});
-  const reply=text=>context.handleDeclarationReply({}, {text,from:{id:123},chat:{id:123}});
+  const callback=(data,message_id=1)=>context.handleDeclarationCallback(env, {data,from:{id:123},message:{chat:{id:123},message_id}});
+  const reply=text=>context.handleDeclarationReply(env, {text,from:{id:123},chat:{id:123}});
   return {state:()=>state,messages,saved,rates,callback,reply};
 }
+test('declaration pilot reuses the work card, sends a forwardable result, then deletes the source', async () => {
+  const h=harness({declarationCardId:51,declarationSourceId:59}, {ADMIN_ID:'123'});
+  await h.callback('declaration:country:KZ');
+  assert.equal(h.messages.length,0,'buttons from an old card must do nothing');
+  await h.callback('declaration:country:KZ',51);
+  await h.reply('0');
+  assert.ok(h.messages.every(message=>message.method==='editMessageText'&&message.message_id===51));
+  await h.reply('0');
+  const result=h.messages.find(message=>message.method==='sendMessage');
+  assert.match(result.text,/<blockquote expandable>[\s\S]+Доплата НДС/);
+  assert.match(buttons(result).find(button=>button.copy_text).copy_text.text,/Итого к оплате/);
+  assert.equal(result.protect_content,undefined);
+  assert.deepEqual(h.messages.slice(-2).map(message=>message.message_id),[51,59]);
+  assert.equal(h.state().stage,'result');
+  assert.equal(h.state().declarationSourceId,null);
+  assert.equal(h.saved.length,1);
+});
+
+test('failed result delivery keeps both the pilot card and the original file', async () => {
+  const h=harness({stage:'paid-vat',country:'BY',paidDuty:0,paidDutyRub:0,declarationCardId:51,declarationSourceId:59},
+    {ADMIN_ID:'123'}, {failResult:true});
+  await h.reply('0');
+  assert.equal(h.state().stage,'paid-vat');
+  assert.equal(h.saved.length,0);
+  assert.equal(h.messages.length,1);
+  assert.equal(h.messages[0].method,'editMessageText');
+  assert.match(h.messages[0].text,/Temporary outage/);
+});
 function buttons(message){return message.reply_markup.inline_keyboard.flat();}
 
 test('assembly buttons are country-specific and keep navigation at payment prompts',async()=>{
