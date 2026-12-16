@@ -1,7 +1,7 @@
 {
   "version": 1,
   "source": "util_sbor_polnyy_spravochnik_s_kommentariyami.xlsx",
-  "generatedAt": "2026-09-24T18:01:56.228Z",
+  "generatedAt": "2026-12-16T22:52:25.938Z",
   "baseRates": {
     "M1": 20000,
     "cargo": 150000
@@ -8655,7 +8655,7 @@
       "payer": "commercial",
       "baseRate": 150000,
       "mass": {
-        "min": 2500,
+        "min": 0,
         "max": 2500,
         "minExclusive": false
       },
@@ -9076,50 +9076,8 @@
       "baseRate": 150000,
       "mass": {
         "min": 20000,
-        "max": 50000,
+        "max": null,
         "minExclusive": true
-      },
-      "ccm": null,
-      "power": null,
-      "source": "N1-N2-N3 грузовые, строка 15: ТС свыше 20 т, но не более 50 т (2024)",
-      "coefficients": {
-        "2025": {
-          "new": 0,
-          "old": 0
-        },
-        "2026": {
-          "new": 0,
-          "old": 0
-        },
-        "2027": {
-          "new": 0,
-          "old": 0
-        },
-        "2028": {
-          "new": 0,
-          "old": 0
-        },
-        "2029": {
-          "new": 0,
-          "old": 0
-        },
-        "2030": {
-          "new": 0,
-          "old": 0
-        }
-      }
-    },
-    {
-      "category": "N3",
-      "vehicleType": "cargo",
-      "vehicleTypeLabel": "Грузовой автомобиль",
-      "powertrain": "any",
-      "payer": "commercial",
-      "baseRate": 150000,
-      "mass": {
-        "min": 20000,
-        "max": 20000,
-        "minExclusive": false
       },
       "ccm": null,
       "power": null,
@@ -9160,50 +9118,8 @@
       "baseRate": 150000,
       "mass": {
         "min": 20000,
-        "max": 50000,
+        "max": null,
         "minExclusive": true
-      },
-      "ccm": null,
-      "power": null,
-      "source": "N1-N2-N3 грузовые, строка 16: Седельные тягачи свыше 20 т, но не более 50 т (2024)",
-      "coefficients": {
-        "2025": {
-          "new": 0,
-          "old": 0
-        },
-        "2026": {
-          "new": 0,
-          "old": 0
-        },
-        "2027": {
-          "new": 0,
-          "old": 0
-        },
-        "2028": {
-          "new": 0,
-          "old": 0
-        },
-        "2029": {
-          "new": 0,
-          "old": 0
-        },
-        "2030": {
-          "new": 0,
-          "old": 0
-        }
-      }
-    },
-    {
-      "category": "N3",
-      "vehicleType": "tractor",
-      "vehicleTypeLabel": "Седельный тягач",
-      "powertrain": "any",
-      "payer": "commercial",
-      "baseRate": 150000,
-      "mass": {
-        "min": 20000,
-        "max": 20000,
-        "minExclusive": false
       },
       "ccm": null,
       "power": null,
@@ -9244,49 +9160,7 @@
       "baseRate": 150000,
       "mass": {
         "min": 20000,
-        "max": 50000,
-        "minExclusive": true
-      },
-      "ccm": null,
-      "power": null,
-      "source": "N1-N2-N3 грузовые, строка 17: Седельные тягачи >20–50 т Евро-5/6, международные (2024)",
-      "coefficients": {
-        "2025": {
-          "new": 0,
-          "old": 0
-        },
-        "2026": {
-          "new": 0,
-          "old": 0
-        },
-        "2027": {
-          "new": 0,
-          "old": 0
-        },
-        "2028": {
-          "new": 0,
-          "old": 0
-        },
-        "2029": {
-          "new": 0,
-          "old": 0
-        },
-        "2030": {
-          "new": 0,
-          "old": 0
-        }
-      }
-    },
-    {
-      "category": "N2",
-      "vehicleType": "tractor-international",
-      "vehicleTypeLabel": "Седельный тягач для международных перевозок",
-      "powertrain": "any",
-      "payer": "commercial",
-      "baseRate": 150000,
-      "mass": {
-        "min": 20000,
-        "max": 5000,
+        "max": null,
         "minExclusive": true
       },
       "ccm": null,
@@ -9328,50 +9202,8 @@
       "baseRate": 150000,
       "mass": {
         "min": 20000,
-        "max": 50000,
+        "max": null,
         "minExclusive": true
-      },
-      "ccm": null,
-      "power": null,
-      "source": "N1-N2-N3 грузовые, строка 18: Автосамосвалы >20–50 т (2024)",
-      "coefficients": {
-        "2025": {
-          "new": 0,
-          "old": 0
-        },
-        "2026": {
-          "new": 0,
-          "old": 0
-        },
-        "2027": {
-          "new": 0,
-          "old": 0
-        },
-        "2028": {
-          "new": 0,
-          "old": 0
-        },
-        "2029": {
-          "new": 0,
-          "old": 0
-        },
-        "2030": {
-          "new": 0,
-          "old": 0
-        }
-      }
-    },
-    {
-      "category": "N3",
-      "vehicleType": "dump-truck",
-      "vehicleTypeLabel": "Самосвал",
-      "powertrain": "any",
-      "payer": "commercial",
-      "baseRate": 150000,
-      "mass": {
-        "min": 20000,
-        "max": 20000,
-        "minExclusive": false
       },
       "ccm": null,
       "power": null,
@@ -9412,50 +9244,8 @@
       "baseRate": 150000,
       "mass": {
         "min": 20000,
-        "max": 50000,
+        "max": null,
         "minExclusive": true
-      },
-      "ccm": null,
-      "power": null,
-      "source": "N1-N2-N3 грузовые, строка 19: Автомобили-фургоны/рефрижераторы >20–50 т (2024)",
-      "coefficients": {
-        "2025": {
-          "new": 0,
-          "old": 0
-        },
-        "2026": {
-          "new": 0,
-          "old": 0
-        },
-        "2027": {
-          "new": 0,
-          "old": 0
-        },
-        "2028": {
-          "new": 0,
-          "old": 0
-        },
-        "2029": {
-          "new": 0,
-          "old": 0
-        },
-        "2030": {
-          "new": 0,
-          "old": 0
-        }
-      }
-    },
-    {
-      "category": "N3",
-      "vehicleType": "van",
-      "vehicleTypeLabel": "Фургон / рефрижератор",
-      "powertrain": "any",
-      "payer": "commercial",
-      "baseRate": 150000,
-      "mass": {
-        "min": 20000,
-        "max": 20000,
-        "minExclusive": false
       },
       "ccm": null,
       "power": null,

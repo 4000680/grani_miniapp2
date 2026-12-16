@@ -105,3 +105,18 @@ export function calculateDeclarationPayment({ priceRub, vehicle, paidDutyRub = 0
   }));
   return { price, duty, excise, vat, util, calculationYear };
 }
+
+// PP RF 1291, section II, points 12 and 17(1), note 9; as amended by 1065/1713.
+export function internationalTractorBasis(vehicle) {
+  const mass = Number(vehicle?.maxMass);
+  if (vehicle?.category !== 'N3' || !Number.isFinite(mass) || mass <= 12000 ||
+      !['tractor', 'tractor-international'].includes(vehicle.cargoType)) return null;
+  const point = mass > 20000 ? '17(1)' : '12';
+  return `ПП РФ от 26.12.2013 № 1291, раздел II, п. ${point}, сноска 9. ` +
+    'Специальный коэффициент применим только к тягачам Евро-5/6 для международных перевозок в пределах количества ТС, подтверждённого Минтрансом по согласованию с Минпромторгом. Без подтверждения применяется обычная ставка.';
+}
+
+export function internationalDeclarationPayment(state) {
+  if (!internationalTractorBasis(state?.vehicle)) return null;
+  return calculateDeclarationPayment({ ...state, vehicle: { ...state.vehicle, cargoType: 'tractor-international' } });
+}

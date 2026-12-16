@@ -69,6 +69,7 @@ import { electricCustomsPowerDetails } from './electric-customs-flow.js';
 import {
   DECLARATION_COUNTRIES,
   calculateDeclarationPayment,
+  internationalTractorBasis, internationalDeclarationPayment,
   findDeclarationPrice
 } from './declaration-flow.js';
 import { isPermanentResultText } from './message-policy.js';
@@ -774,11 +775,13 @@ function cargoTypePrompt(vehicle, candidates, declarationMode = false) {
       `Категория: ${escapeHtml(vehicle.category)}`,
       `Технически допустимая максимальная масса: ${vehicle.maxMass} кг`,
       '',
-      'Выберите подходящий тип — это нужно для выбора ставки утильсбора.'
+      'Выберите подходящий тип — это нужно для выбора ставки утильсбора.',
+      ...(candidates.some(item => item.id === 'tractor-international') ? ['',
+        internationalTractorBasis({ ...vehicle, cargoType: 'tractor' })] : [])
     ].join('\n'),
     reply_markup: {
       inline_keyboard: [
-        ...candidates.map(item => ([{ text: item.label, callback_data: `calc:cargo:${item.id}` }])),
+        ...candidates.map(item => ([{ text: item.id === 'tractor-international' ? '🌐 Международный (есть подтверждение Минтранса)' : item.label, callback_data: `calc:cargo:${item.id}` }])),
         [
           { text: '← Назад', callback_data: declarationMode ? 'declaration:back:start' : 'calc:back:document' },
           { text: '🏠 Главное меню', callback_data: declarationMode ? 'declaration:result:menu' : 'calc:menu' }
@@ -4821,6 +4824,9 @@ async function showDeclarationStep(env, chatId, userId, state, payload) {
 
 function declarationResultMessage(state, payment, resultText) {
   const reply_markup = declarationResultKeyboard(payment.calculationYear < 2027);
+  if (state.vehicle.cargoType === 'tractor' && internationalTractorBasis(state.vehicle)) {
+    reply_markup.inline_keyboard.unshift([{ text: '🌐 Расчёт по спецкоэффициенту', callback_data: 'declaration:result:international' }]);
+  }
   if (!state.declarationCardId && !state.declarationPilotResult) return { text: resultText, parse_mode: 'HTML', reply_markup };
   const plainText = resultText.replace(/<[^>]+>/g, '').replace(/&(?:lt|gt|amp);/g, entity =>
     ({ '&lt;': '<', '&gt;': '>', '&amp;': '&' })[entity]);
@@ -4943,6 +4949,8 @@ function declarationResultText(state, payment) {
     `✅ <b>Расчёт утильсбора по декларации · ставки ${payment.calculationYear} года</b>`,
     '',
     ...declarationVehicleLines(state.vehicle),
+    ...(state.vehicle.cargoType === 'tractor' ? ['Тип: седельный тягач (обычная ставка).'] : []),
+    ...(state.vehicle.cargoType === 'tractor-international' ? ['Тип: седельный тягач для международных перевозок.', escapeHtml(internationalTractorBasis(state.vehicle) || '')] : []),
     ...(state.vehicle.scanRecognized ? sbktsScanNotice() : []),
     `<b>${state.ftsNameSource === 'document' ? 'Наименование подтверждено пользователем' : 'Наименование ФТС'}:</b> ${escapeHtml(state.ftsName)}`,
     `<b>Стоимость по перечню:</b> ${formatMoney(payment.price, true)}`,
@@ -5121,7 +5129,7 @@ async function finishDeclarationPayment(env, chatId, userId, complete) {
   const sent = complete.declarationRichCard && complete.declarationCardId
     ? await editDeclarationCard(env, telegram, chatId, complete.declarationCardId, payload)
     : await telegram(env, 'sendMessage', { chat_id: chatId, ...payload });
-  const resultState = { ...complete, stage: 'result' };
+  const resultState = { ...complete, stage: 'result', declarationResultId: sent.message_id };
   if (complete.declarationCardId) Object.assign(resultState, {
     declarationCardId: null, declarationSourceId: null, declarationPilotResult: true,
     declarationResultId: complete.declarationRichCard ? complete.declarationCardId : sent.message_id
@@ -5211,6 +5219,20 @@ async function handleDeclarationCallback(env, query) {
   if (query.data === 'declaration:result:new') return sendDeclarationStart(env, message.chat.id, userId, { pilot: Boolean(state?.declarationPilotResult) });
   if (state?.declarationPilotResult && state.declarationResultId !== message.message_id &&
       state.stage === 'result' && query.data !== 'declaration:result:year:back') return;
+  if (query.data === 'declaration:result:international') {
+    if (state?.mode !== 'declaration' || state.stage !== 'result' ||
+        state.declarationResultId !== message.message_id || state.vehicle?.cargoType !== 'tractor') return;
+    const payment = internationalDeclarationPayment(state);
+    if (!payment) return;
+    const vehicle = { ...state.vehicle, cargoType: 'tractor-international' };
+    await telegram(env, 'sendMessage', {
+      chat_id: message.chat.id, parse_mode: 'HTML',
+      text: '⚠️ <b>Условный расчёт по специальному коэффициенту</b>\n' +
+        'Не заменяет основной расчёт без подтверждения Минтранса.\n\n' +
+        declarationResultText({ ...state, vehicle }, payment)
+    });
+    return;
+  }
   if (query.data === 'declaration:result:year:2027' && state?.mode === 'declaration' && state.stage === 'result') {
     const payment = calculateDeclarationPayment({ ...state, calculationYear: 2027 });
     if (state.declarationRichCard) return editDeclarationCard(env, telegram, message.chat.id, message.message_id, {
@@ -5231,10 +5253,14 @@ async function handleDeclarationCallback(env, query) {
     const payment = calculateDeclarationPayment(complete);
     if (state.declarationRichCard) return editDeclarationCard(env, telegram, message.chat.id, message.message_id,
       declarationResultMessage(complete, payment, declarationResultText(complete, payment)));
-    await telegram(env, 'sendMessage', {
+    const sent = await telegram(env, 'sendMessage', {
       chat_id: message.chat.id,
       ...declarationResultMessage(complete, payment, declarationResultText(complete, payment))
     });
+    // Bind the new special-rate button to this result, never to an older calculation.
+    if (complete.vehicle.cargoType === 'tractor') {
+      await setCustomsState(env, userId, { ...complete, declarationResultId: sent.message_id });
+    }
     return;
   }
   if (state?.mode !== 'declaration') return;

@@ -15,8 +15,9 @@ const BASE = { M1: 20000, cargo: 150000 };
 const years = [2025, 2026, 2027, 2028, 2029, 2030];
 
 function numeric(value) {
-  const result = Number(String(value ?? '').replace(',', '.'));
-  return Number.isFinite(result) ? result : null;
+  if (value == null || String(value).trim() === '') return null;
+  const result = Number(String(value).replace(',', '.'));
+  return Number.isFinite(result) && result > 0 ? result : null;
 }
 
 function range(text, scale = 1) {
@@ -55,6 +56,18 @@ function cargoType(label) {
   return { id: 'cargo', label: 'Грузовой автомобиль' };
 }
 
+// Read only the mass expression, not Euro class numbers or a year in parentheses.
+function cargoMass(label) {
+  const text = label.replace(/(\d),(?=\d)/g, '$1.').replace(/[–—]/g, '-');
+  const match = text.match(/(свыше\s+|не более\s+|>\s*)?(\d+(?:\.\d+)?)(?:\s*т\s*,?\s*но не более\s+|\s*-\s*)(\d+(?:\.\d+)?)\s*т(?:[\s,()]|$)/u)
+    || text.match(/(свыше\s+|не более\s+|>\s*)(\d+(?:\.\d+)?)\s*т(?:[\s,()]|$)/u);
+  if (!match) throw new Error(`Unknown cargo mass: ${label}`);
+  const first = Number(match[2]) * 1000;
+  if (match[3]) return { min: first, max: Number(match[3]) * 1000, minExclusive: true };
+  if (match[1].trim() === 'не более') return { min: 0, max: first, minExclusive: false };
+  return { min: first, max: null, minExclusive: true };
+}
+
 function cargoCategory(mass) {
   if (mass.max !== null && mass.max <= 3500) return 'N1';
   if (mass.max !== null && mass.max <= 12000) return 'N2';
@@ -86,7 +99,7 @@ const cargoRows = XLSX.utils.sheet_to_json(workbook.Sheets['N1-N2-N3 грузо�
 const cargoHeader = cargoRows[0];
 for (const row of cargoRows.slice(1)) {
   const label = String(row[1] || '');
-  const mass = range(label, 1000);
+  const mass = cargoMass(label);
   const type = cargoType(label);
   addRateRow(records, {
     category: cargoCategory(mass), vehicleType: type.id, vehicleTypeLabel: type.label,

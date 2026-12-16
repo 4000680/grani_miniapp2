@@ -24,7 +24,7 @@ export function cargoTypeCandidates({ category, maxMass, year, age }) {
   const normalizedCategory = normalCategory(category);
   const matches = directory.records.filter(record =>
     record.category === normalizedCategory && record.powertrain === 'any' &&
-    record.coefficients?.[rateYear(year)]?.[age] != null && inRange(maxMass, record.mass)
+    record.coefficients?.[rateYear(year)]?.[age] > 0 && inRange(maxMass, record.mass)
   );
   return [...new Map(matches.map(record => [record.vehicleType, {
     id: record.vehicleType,
@@ -34,7 +34,8 @@ export function cargoTypeCandidates({ category, maxMass, year, age }) {
 
 export function detectCargoType(text = '') {
   const value = String(text).toLowerCase();
-  if (/международ|евро[- ]?[56]/i.test(value) && /тягач/i.test(value)) return 'tractor-international';
+  // Euro class and intended use alone do not prove Mintrans confirmation.
+  // The special rate requires explicit user selection.
   if (/седельн|тягач/i.test(value)) return 'tractor';
   if (/самосвал/i.test(value)) return 'dump-truck';
   if (/фургон|рефриж/i.test(value)) return 'van';
@@ -49,7 +50,7 @@ export function selectUtilRate({ category, vehicleType = null, maxMass = null, p
   const selectedVehicleType = vehicleType === 'van' && ['N1', 'N2'].includes(normalizedCategory)
     ? 'cargo' : vehicleType;
   const matches = directory.records.filter(record => {
-    if (record.category !== normalizedCategory || record.coefficients?.[selectedYear]?.[age] == null) return false;
+    if (record.category !== normalizedCategory || !(record.coefficients?.[selectedYear]?.[age] > 0)) return false;
     if (normalizedCategory === 'M1') {
       return record.powertrain === powertrain && record.payer === payer &&
         inRange(ccm, record.ccm) && inRange(powerKw, record.power);
