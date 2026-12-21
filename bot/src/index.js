@@ -11,6 +11,7 @@ import { canUseBlueInk } from './blue-ink-access.js';
 import { handleBlueInkCallback, handleBlueInkUpload } from './blue-ink.js';
 import { reportBotIncident, monitorBotOperation, pollBotMonitoring, listBotIncidents, incidentText, vehicleFileContext } from './bot-monitoring.js';
 import { createDocumentTask } from './document-task.js';
+import { enqueuePdf, runPdfQueue, pdfQueueName, retryPdfRead } from './pdf-queue.js';
 import { canCheckSignature, setSignatureAccess, filterSignatureState } from './signature-access.js';
 import { canCheckFts, setFtsAccess } from './fts-access.js';
 import { offerFtsCheck, handleFtsCallback } from './fts.js';
@@ -107,11 +108,22 @@ import {
 import { ApplicationsStore as BaseApplicationsStore } from './applications-store.js';
 
 export class ApplicationsStore extends BaseApplicationsStore {
+  async enqueuePdfCalculation(job) {
+    return enqueuePdf(this.ctx.storage, job, Date.now(), job.kind === 'private' ? async () => {
+      const sent = await telegramRequest(this.env, 'sendMessage', {
+        chat_id: job.message.chat.id,
+        text: '⏳ PDF принят. Ожидает обработки в очереди.',
+        reply_parameters: { message_id: job.message.message_id, allow_sending_without_reply: true }
+      }, { signal: AbortSignal.timeout(3500) });
+      return sent.message_id;
+    } : undefined);
+  }
+
   async armSbktsFallback(job) {
     return this.ctx.storage.transaction(async tx => {
       if (await tx.get('sbkts-fallback')) return false;
       await tx.put('sbkts-fallback', { job });
-      await tx.setAlarm(Date.now() + 15000);
+      await tx.setAlarm(Date.now() + (job.delayMs || 15000));
       return true;
     });
   }
@@ -130,6 +142,16 @@ export class ApplicationsStore extends BaseApplicationsStore {
   }
 
   async alarm() {
+    if (await this.ctx.storage.get('pdf-queue-shard')) {
+      return runPdfQueue(this.ctx.storage, {
+        process: (job, progress) => monitorBotOperation(this.env, {
+          section: job.kind === 'private' ? 'document' : 'group_document',
+          userId: job.message?.from?.id || job.query?.from?.id,
+          stage: 'чтение PDF и расчёт', maxMs: 120000
+        }, () => processQueuedPdf(this.env, job, progress)),
+        interrupted: job => interruptedPdf(this.env, job)
+      });
+    }
     const state = await this.ctx.storage.transaction(async tx => {
       const current = await tx.get('sbkts-fallback');
       if (current?.job) {
@@ -365,7 +387,7 @@ async function telegram(env, method, data, { signal } = {}) {
 async function telegramRequest(env, method, data, { signal } = {}) {
   if (!env.BOT_TOKEN) throw new Error('BOT_TOKEN is not configured');
   const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: 'POST', signal,
+    method: 'POST', signal: signal || (env.PDF_QUEUE_ACTIVE ? AbortSignal.timeout(10000) : undefined),
     headers: data instanceof FormData ? undefined : { 'content-type': 'application/json' },
     body: data instanceof FormData ? data : JSON.stringify(data)
   });
@@ -4134,7 +4156,7 @@ async function runSbktsScan(env, message, card, offer, declarationState, budget 
   }
 }
 
-async function handleDocument(env, message) {
+async function handleDocument(env, message, queue = null) {
   const document = message.document;
   const isPdf = document.mime_type === 'application/pdf' || /\.pdf$/i.test(document.file_name || '');
   if (!isPdf) {
@@ -4173,15 +4195,26 @@ async function handleDocument(env, message) {
   const prompt = {
     text: declarationState?.mode === 'declaration' ? '📄 Читаю документ для расчёта по декларации…' : '📄 Читаю документ и рассчитываю утильсбор…'
   };
-  let status = declarationState?.declarationCardId ? await showDeclarationStep(env, message.chat.id, userId, declarationState, prompt)
-    : await telegram(env, 'sendMessage', { chat_id: message.chat.id, ...prompt });
+  let status;
+  if (declarationState?.declarationCardId) {
+    if (queue?.statusId) await deleteBotMessage(env, userId, queue.statusId, 'PDF queue receipt cleanup');
+    status = await showDeclarationStep(env, message.chat.id, userId, declarationState, prompt);
+  } else if (queue?.statusId) {
+    // Reuse the queue receipt; if the user deleted it, start a fresh card.
+    status = await telegram(env, 'editMessageText', { chat_id: message.chat.id,
+      message_id: queue.statusId, ...prompt }).catch(() => null);
+    if (!status?.message_id) status = await telegram(env, 'sendMessage', { chat_id: message.chat.id, ...prompt });
+  } else status = await telegram(env, 'sendMessage', { chat_id: message.chat.id, ...prompt });
+  await queue?.progress({ statusId: status.message_id, phase: 'reading',
+    declarationCardId: declarationState?.declarationCardId || null });
   let fallback = null;
   const media = env.OPENAI_API_KEY ? sbktsScanMedia(message) : null;
   if (media && message.chat.type === 'private' && message.from?.id === message.chat.id &&
       await canUseSbktsScan(env, userId).catch(() => false)) {
     const job = env.APPLICATIONS?.getByName(`sbkts-fallback:${userId}:${message.message_id}`);
     const armed = await job?.armSbktsFallback({
-      userId, sourceId: message.message_id, promptId: status.message_id, media, declarationState
+      userId, sourceId: message.message_id, promptId: status.message_id, media, declarationState,
+      ...(queue ? {delayMs: 50000} : {})
     }).catch(() => null);
     if (armed === false) {
       if (!declarationState?.declarationCardId) {
@@ -4189,19 +4222,20 @@ async function handleDocument(env, message) {
       }
       return;
     }
-    if (armed) fallback = job;
+    if (armed) { fallback = job; await queue?.progress({ phase: 'fallback' }); }
   }
-  const task = createDocumentTask();
+  const task = queue ? createDocumentTask(45000) : createDocumentTask();
   try {
     await task.run('сохранение статуса загрузки', () => trackTemporaryMessage(env, userId, status.message_id), 2000);
     const pilot = env.APPLICATIONS && await documentPilot(env, message, declarationState);
     if (pilot) await documentProgress(env, userId, status.message_id, 'Загружаю PDF…');
-    const file = await task.run('получение файла из Telegram', signal => telegram(env, 'getFile', { file_id: document.file_id }, { signal }), 6000);
-    const bytes = await task.run('скачивание PDF из Telegram', async signal => {
+    const retry = queue ? retryPdfRead : fn => fn();
+    const file = await retry(() => task.run('получение файла из Telegram', signal => telegram(env, 'getFile', { file_id: document.file_id }, { signal }), 6000));
+    const bytes = await retry(() => task.run('скачивание PDF из Telegram', async signal => {
       const response = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`, { signal });
-      if (!response.ok) throw new Error('Telegram не отдал файл для скачивания');
+      if (!response.ok) throw Object.assign(new Error('Telegram не отдал файл для скачивания'), { telegramCode: response.status });
       return new Uint8Array(await response.arrayBuffer());
-    }, 10000);
+    }, 10000));
     if (declarationState?.declarationRichCard && await isCurrentDeclarationDocument(env, userId, declarationState)) {
       await deleteBotMessage(env, userId, message.message_id, 'Declaration file cleanup');
     }
@@ -4216,6 +4250,7 @@ async function handleDocument(env, message) {
     const { document: parsedDocument, vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes, new Date(), { checkSignature }));
     if (fallback && !await fallback.settleSbktsFallback()) return;
     fallback = null;
+    await queue?.progress({ phase: 'delivery' });
     if (pilot) await documentProgress(env, userId, status.message_id, 'Проверяю результат и готовлю карточку…');
     let contractButton = null;
     if (message.chat.type === 'private' && String(message.chat.id) === String(userId)) {
@@ -4233,6 +4268,7 @@ async function handleDocument(env, message) {
     }
     if (declarationState?.declarationCardId &&
         !await isCurrentDeclarationDocument(env, userId, declarationState)) return;
+    await queue?.progress({ phase: 'delivery' });
     if (await resolveDocumentClarification(env, message, status, declarationState, controlled)) return;
     if (!isVehicleDocumentInputIssue(controlled.code)) {
       await reportBotIncident(env, { section: 'document', userId, code: error.code === 'DOCUMENT_TIMEOUT' ? 'DOCUMENT_TIMEOUT' : 'DOCUMENT_ERROR', stage: error.documentStage, attachment: document, documentType: controlled.details?.vehicle?.type });
@@ -4285,13 +4321,13 @@ async function downloadTelegramDocument(env, document, task) {
   }, 10000);
 }
 
-async function offerGroupCalculation(env, message) {
+async function offerGroupCalculation(env, message, queued = false) {
   const document = message.document;
   if (!isPdfDocument(document) || document.file_size > 20 * 1024 * 1024) return;
   let type;
   try {
-    const task = createDocumentTask();
-    const bytes = await downloadTelegramDocument(env, document, task);
+    const task = queued ? createDocumentTask(45000) : createDocumentTask();
+    const bytes = await (queued ? retryPdfRead : fn => fn())(() => downloadTelegramDocument(env, document, task));
     const pdf = await task.run('определение типа PDF', () => readPdf(bytes));
     type = vehicleDocumentType(pdf);
   } catch {
@@ -4312,7 +4348,7 @@ async function offerGroupCalculation(env, message) {
   });
 }
 
-async function handleGroupCalculation(env, query) {
+async function handleGroupCalculation(env, query, queue = null) {
   const botMessage = query.message;
   const sourceMessage = botMessage?.reply_to_message;
   if (!isGroupChat(botMessage?.chat) || !isPdfDocument(sourceMessage?.document)) {
@@ -4324,7 +4360,7 @@ async function handleGroupCalculation(env, query) {
     return;
   }
 
-  await telegram(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Рассчитываю…' });
+  if (!queue) await telegram(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Рассчитываю…' });
   await telegram(env, 'editMessageText', {
     chat_id: botMessage.chat.id,
     message_id: botMessage.message_id,
@@ -4332,16 +4368,18 @@ async function handleGroupCalculation(env, query) {
     reply_markup: { inline_keyboard: [] }
   });
 
+  await queue?.progress({statusId:botMessage.message_id,phase:'reading'});
   try {
     const document = sourceMessage.document;
     if (document.file_size > 20 * 1024 * 1024) throw new Error('Файл больше 20 МБ');
-    const task = createDocumentTask();
-    const bytes = await downloadTelegramDocument(env, document, task);
+    const task = queue ? createDocumentTask(45000) : createDocumentTask();
+    const bytes = await (queue ? retryPdfRead : fn => fn())(() => downloadTelegramDocument(env, document, task));
     const { vehicle, util, deadline } = await task.run('чтение PDF и расчёт', () => processVehicleDocument(bytes));
     if (env.ANALYTICS_DB) {
       try { await createDocumentTask(1000).run('запись статистики документа', () => recordDocumentType(env.ANALYTICS_DB, query.from?.id, vehicle.type === 'sbkts' ? 'sbkts' : 'epts')); }
       catch (error) { console.error('Analytics document tracking failed', error); }
     }
+    await queue?.progress({phase:'delivery'});
     await telegram(env, 'editMessageText', {
       chat_id: botMessage.chat.id,
       message_id: botMessage.message_id,
@@ -5905,8 +5943,84 @@ async function handleAnalyticsAdminText(env, message) {
   return true;
 }
 
+// Queue only vehicle PDF routes, after support, services and contract routing.
+async function queueVehiclePdf(env, kind, message, query = null) {
+  const source = kind === 'group-calculate' ? query.message.reply_to_message : message;
+  const chat = kind === 'group-calculate' ? query.message.chat : message.chat;
+  const userId = message?.from?.id || chat.id;
+  const current = kind === 'private' ? await getCustomsState(env, userId) : null;
+  const guard = current?.mode === 'declaration' ? {
+    card: current.declarationCardId || null, stage: current.stage, source: current.declarationSourceId || null
+  } : null;
+  const pdfMessage = item => ({
+    chat: {id:item.chat.id,type:item.chat.type}, from:item.from && {id:item.from.id},
+    message_id:item.message_id, document:item.document && {file_id:item.document.file_id,
+      file_name:item.document.file_name, mime_type:item.document.mime_type, file_size:item.document.file_size},
+    is_topic_message:item.is_topic_message, message_thread_id:item.message_thread_id
+  });
+  const job = { id: kind + ':' + chat.id + ':' + (kind === 'group-calculate' ? query.message.message_id : source.message_id),
+    kind, guard, ...(kind === 'group-calculate' ? {query:{id:query.id,from:{id:query.from?.id},
+      message:{...pdfMessage(query.message),reply_to_message:pdfMessage(source)}}} : {message:pdfMessage(message)}) };
+  return env.APPLICATIONS.getByName(pdfQueueName(chat.id)).enqueuePdfCalculation(job);
+}
+
+async function processQueuedPdf(env, job, progress) {
+  env = {...env, PDF_QUEUE_ACTIVE:true};
+  if (job.kind === 'group-offer') return offerGroupCalculation(env, job.message, true);
+  if (job.kind === 'group-calculate') return handleGroupCalculation(env, job.query, {progress});
+  const {message} = job;
+  const current = await getCustomsState(env, message.from?.id || message.chat.id);
+  const active = current?.mode === 'declaration' ? {
+    card: current.declarationCardId || null, stage: current.stage, source: current.declarationSourceId || null
+  } : null;
+  if (JSON.stringify(active) !== JSON.stringify(job.guard)) {
+    const text = 'Режим расчёта изменился, пока PDF ожидал обработки. Отправьте документ повторно в нужном разделе.';
+    if (job.statusId) await telegram(env,'editMessageText',{chat_id:message.chat.id,message_id:job.statusId,text,reply_markup:documentErrorKeyboard()});
+    else await telegram(env,'sendMessage',{chat_id:message.chat.id,text,reply_markup:documentErrorKeyboard()});
+    return;
+  }
+  return handleDocument(env, message, {...job,progress});
+}
+
+async function interruptedPdf(env, job) {
+  if (job.kind === 'group-offer') return;
+  if (job.phase === 'fallback') return; // Existing durable OCR alarm owns this card.
+  const message = job.kind === 'group-calculate' ? job.query.message : job.message;
+  if (job.kind === 'group-calculate') {
+    if (job.phase !== 'delivery') await deleteBotMessage(env,message.chat.id,message.message_id,'PDF queue recovery');
+    return;
+  }
+  const text = '⚠️ Обработка PDF прервалась. Если результат не появился, отправьте документ повторно.';
+  // Once delivery has started, the original card could already contain a result.
+  // Never replace a completed card or a newer declaration flow.
+  if (job.declarationCardId && job.phase === 'reading') {
+    const userId=message.from?.id || message.chat.id;
+    const current=await getCustomsState(env,userId);
+    if (current?.declarationCardId===job.declarationCardId && current.declarationSourceId===message.message_id &&
+        current.stage==='reading-document') {
+      const input={...current,stage:'input',declarationSourceId:null};
+      await setCustomsState(env,userId,input);
+      const edited=await showDeclarationStep(env,message.chat.id,userId,input,{
+        text,reply_markup:documentErrorKeyboard()
+      }).catch(()=>null);
+      if(edited)return;
+    }
+  }
+  if (job.statusId && job.phase !== 'delivery' && !job.declarationCardId) {
+    const edited = await telegram(env,'editMessageText',{chat_id:message.chat.id,message_id:job.statusId,text,
+      reply_markup:documentErrorKeyboard()}, { signal:AbortSignal.timeout(5000) }).catch(()=>null);
+    if (edited) return;
+  }
+  await telegram(env,'sendMessage',{chat_id:message.chat.id,text,
+    reply_markup:documentErrorKeyboard()}, {signal:AbortSignal.timeout(5000)}).catch(()=>{});
+}
+
 async function handleUpdate(env, update) {
   if (isGroupChat(update.message?.chat)) {
+    if (env.APPLICATIONS && isPdfDocument(update.message.document) && !(update.message.document.file_size > 20 * 1024 * 1024)) {
+      await queueVehiclePdf(env,'group-offer',update.message);
+      return;
+    }
     await offerGroupCalculation(env, update.message);
     return;
   }
@@ -5980,6 +6094,10 @@ async function handleUpdate(env, update) {
     && await handleBlueInkUpload(env, update.message, applicationsStub(env, update.message.from?.id), telegram)) return;
   if (update.message?.photo && env.OPENAI_API_KEY && await offerSbktsScan(env, update.message)) return;
   if (update.message?.document) {
+    if (env.APPLICATIONS && isPdfDocument(update.message.document) && !(update.message.document.file_size > 20 * 1024 * 1024)) {
+      await queueVehiclePdf(env,'private',update.message);
+      return;
+    }
     await handleDocument(env, update.message);
     return;
   }
@@ -6038,6 +6156,11 @@ async function handleUpdate(env, update) {
     if (store) await restoreAdminPilotCallback(query, store);
   }
   if (query.data === 'group:calculate') {
+    if (env.APPLICATIONS && isGroupChat(query.message?.chat) && isPdfDocument(query.message?.reply_to_message?.document)) {
+      await telegram(env,'answerCallbackQuery',{callback_query_id:query.id,text:'Документ добавлен в очередь'});
+      await queueVehiclePdf(env,'group-calculate',null,query);
+      return;
+    }
     await handleGroupCalculation(env, query);
     return;
   }
@@ -6166,7 +6289,7 @@ export default {
       }
       if (request.method === 'GET' && url.pathname.startsWith('/setup/')) return setupBot(request, env);
       if (request.method === 'GET' && url.pathname === '/') {
-        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'contract-scan-v64' });
+        return Response.json({ ok: true, service: 'grani-telegram-bot', version: 'contract-scan-v64-pdf-queue-v1' });
       }
       if (request.method !== 'POST' || url.pathname !== '/webhook') return new Response('Not found', { status: 404 });
       if (!env.WEBHOOK_SECRET || request.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET) {
