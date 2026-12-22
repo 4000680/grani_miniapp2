@@ -69,8 +69,8 @@ import {
 import { electricCustomsPowerDetails } from './electric-customs-flow.js';
 import {
   DECLARATION_COUNTRIES,
-  calculateDeclarationPayment,
-  internationalTractorBasis, internationalDeclarationPayment,
+  calculateDeclarationPayment, resolveDeclarationDuty, parseDeclarationDutyInput,
+  internationalTractorBasis, internationalDeclarationAlternatives,
   findDeclarationPrice
 } from './declaration-flow.js';
 import { isPermanentResultText } from './message-policy.js';
@@ -4862,6 +4862,9 @@ async function showDeclarationStep(env, chatId, userId, state, payload) {
 
 function declarationResultMessage(state, payment, resultText) {
   const reply_markup = declarationResultKeyboard(payment.calculationYear < 2027);
+  reply_markup.inline_keyboard.unshift([
+    { text: '✏️ ТН ВЭД / пошлина', callback_data: 'declaration:result:duty' }
+  ]);
   if (state.vehicle.cargoType === 'tractor' && internationalTractorBasis(state.vehicle)) {
     reply_markup.inline_keyboard.unshift([{ text: '🌐 Расчёт по спецкоэффициенту', callback_data: 'declaration:result:international' }]);
   }
@@ -4877,7 +4880,9 @@ function declarationResultMessage(state, payment, resultText) {
     { text: fullCopy ? '📋 Скопировать расчёт' : '📋 Скопировать итог', copy_text: { text: fullCopy ? plainText : shortText } }
   ]);
   const total = payment.util.length === 1 ? formatMoney(payment.util[0].total) : null;
-  const summary = total ? `✅ <b>Расчёт по декларации · ${total}</b>` : '✅ <b>Расчёт по декларации готов</b>';
+  const summary = !payment.dutyRate?.confirmed
+    ? `⚠️ <b>Предварительный расчёт по декларации${total ? ` · ${total}` : ''}</b>`
+    : total ? `✅ <b>Расчёт по декларации · ${total}</b>` : '✅ <b>Расчёт по декларации готов</b>';
   const detailsTitle = `Подробности · ставки ${payment.calculationYear} года`;
   const breakdown = resultText.slice(resultText.indexOf('\n') + 1).trimStart();
   if (state.declarationRichCard) return {
@@ -4992,11 +4997,14 @@ function declarationResultText(state, payment) {
     ...(state.vehicle.scanRecognized ? sbktsScanNotice() : []),
     `<b>${state.ftsNameSource === 'document' ? 'Наименование подтверждено пользователем' : 'Наименование ФТС'}:</b> ${escapeHtml(state.ftsName)}`,
     `<b>Стоимость по перечню:</b> ${formatMoney(payment.price, true)}`,
-    ...(state.priceName ? [`<b>Выбранное наименование в перечне:</b> ${escapeHtml(state.priceName)}`] : []),
+    ...(state.priceName ? [`<b>Выбранное наименование в перечне:</b> ${escapeHtml(state.priceName)}${payment.priceRow ? ` (№ ${payment.priceRow})` : ''}`] : []),
     ...(state.nameClarificationRequired ? [DECLARATION_NAME_WARNING] : []),
     '',
     '<b>Российские платежи</b>',
-    `Таможенная пошлина 15%: ${formatMoney(payment.duty)}`,
+    `Таможенная пошлина${payment.dutyRate?.percent == null ? '' : ` ${payment.dutyRate.percent}%`}: ${formatMoney(payment.duty)}`,
+    ...(payment.dutyRate?.code ? [`Код ТН ВЭД: ${payment.dutyRate.code}`] : []),
+    ...(payment.dutyRate ? [`Основание: ${payment.dutyRate.source}`] : []),
+    ...(!payment.dutyRate?.confirmed ? ['⚠️ Предварительный расчёт: проверьте ставку по коду ТН ВЭД кнопкой «ТН ВЭД / пошлина».'] : []),
     `Акциз: ${formatMoney(payment.excise)}`,
     `НДС 22%: ${formatMoney(payment.vat)}`,
     '',
@@ -5159,7 +5167,45 @@ async function continueDeclarationAfterDocument(env, chatId, userId, state, vehi
   await promptDeclarationFtsName(env, chatId, userId, declaration);
 }
 
+function declarationAdjustmentPrompt(hasResult, vehicle) {
+  const tractor = internationalTractorBasis(vehicle);
+  const age = new Date().getUTCFullYear() - Number(vehicle?.year);
+  const quickRates = tractor && Number.isFinite(age) && age >= 0 && age < 7 ? [
+    [{ text: '5% — новый, Евро-4 и выше', callback_data: 'declaration:adjust:rate:5' }],
+    [{ text: '10% — прочие новые / б/у до 7 лет', callback_data: 'declaration:adjust:rate:10' }]
+  ] : [];
+  return {
+    text: 'Выберите подтверждённую ставку пошлины по документам или укажите код ТН ВЭД из графы 33. Если ставка специфическая, введите точную российскую пошлину (например, «сумма 517040»).',
+    parse_mode: 'HTML',
+    reply_markup: declarationKeyboard(quickRates, hasResult ? 'declaration:adjust:cancel' : 'declaration:adjust:vat')
+  };
+}
+
+async function promptDeclarationAdjustment(env, chatId, userId, state) {
+  const next = { ...state, stage: 'declaration-duty' };
+  delete next.pendingTnVedCode;
+  if (state.stage === 'result') {
+    // Keep every finished calculation intact. The correction opens a new message.
+    next.declarationRichCard = false;
+    next.declarationCardId = null;
+    next.adjustmentOriginal = { declarationRichCard: state.declarationRichCard ?? false };
+  }
+  const payload = declarationAdjustmentPrompt(Boolean(state.declarationResultId), state.vehicle);
+  await setCustomsState(env, userId, next);
+  const sent = next.declarationCardId
+    ? await showDeclarationStep(env, chatId, userId, next, payload)
+    : await telegram(env, 'sendMessage', { chat_id: chatId, ...payload });
+  await setCustomsState(env, userId, { ...next, declarationAdjustmentPromptId: sent.message_id });
+  await trackTemporaryMessage(env, userId, sent.message_id);
+}
+
 async function finishDeclarationPayment(env, chatId, userId, complete) {
+  // A tractor cannot be finalized using the old category-wide 15% estimate.
+  if (['tractor', 'tractor-international'].includes(complete.vehicle?.cargoType) &&
+      complete.tnVedCode == null && complete.dutyPercent == null && complete.dutyAmountRub == null) {
+    return promptDeclarationAdjustment(env, chatId, userId, complete);
+  }
+
   const payment = calculateDeclarationPayment(complete);
   complete.calculationYear = payment.calculationYear;
   const resultText = declarationResultText(complete, payment);
@@ -5167,7 +5213,12 @@ async function finishDeclarationPayment(env, chatId, userId, complete) {
   const sent = complete.declarationRichCard && complete.declarationCardId
     ? await editDeclarationCard(env, telegram, chatId, complete.declarationCardId, payload)
     : await telegram(env, 'sendMessage', { chat_id: chatId, ...payload });
-  const resultState = { ...complete, stage: 'result', declarationResultId: sent.message_id };
+  const resultState = { ...complete, stage: 'result', declarationResultId: sent.message_id, declarationAdjustmentPromptId: null };
+  delete resultState.adjustmentOriginal;
+  if (complete.declarationAdjustmentPromptId && complete.declarationAdjustmentPromptId !== complete.declarationCardId) {
+    await deleteBotMessage(env, chatId, complete.declarationAdjustmentPromptId, 'Declaration adjustment cleanup');
+    await releaseTemporaryMessage(env, userId, complete.declarationAdjustmentPromptId);
+  }
   if (complete.declarationCardId) Object.assign(resultState, {
     declarationCardId: null, declarationSourceId: null, declarationPilotResult: true,
     declarationResultId: complete.declarationRichCard ? complete.declarationCardId : sent.message_id
@@ -5194,6 +5245,31 @@ async function handleDeclarationReply(env, message) {
   if (state.stage === 'reading-document') return true;
   const sendStep = payload => state.declarationCardId ? showDeclarationStep(env, message.chat.id, userId, state, payload)
     : telegram(env, 'sendMessage', { chat_id: message.chat.id, ...payload });
+  if (state.stage === 'declaration-duty') {
+    let next = { ...state };
+    try {
+      const input = parseDeclarationDutyInput(message.text);
+      if (!input) throw new Error('Введите код ТН ВЭД, процентную ставку или сумму в рублях');
+      if (input.tnVedCode) {
+        // Keep pending unknown codes separate from the last completed result.
+        next = { ...next, tnVedCode: input.tnVedCode, dutyPercent: null, dutyAmountRub: null };
+        await setCustomsState(env, userId, { ...state, pendingTnVedCode: input.tnVedCode });
+      } else {
+        next = { ...next, tnVedCode: state.pendingTnVedCode || state.tnVedCode, dutyPercent: null, dutyAmountRub: null, ...input };
+      }
+      resolveDeclarationDuty(next);
+      delete next.pendingTnVedCode;
+      await finishDeclarationPayment(env, message.chat.id, userId, next);
+      if (state.declarationRichCard && message.message_id) await deleteBotMessage(env, message.chat.id, message.message_id, 'Declaration adjustment accepted');
+    } catch (error) {
+      const payload = declarationAdjustmentPrompt(Boolean(state.declarationResultId), state.vehicle);
+      payload.text = escapeHtml(error.message || error) + '\n\n' + payload.text;
+      if (state.declarationCardId) await sendStep(payload);
+      else if (state.declarationAdjustmentPromptId) await telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: state.declarationAdjustmentPromptId, ...payload });
+      else await sendStep(payload);
+    }
+    return true;
+  }
   if (state.stage === 'fts-name' || state.stage === 'price-choice') {
     const found = findDeclarationPrice(message.text);
     if (found.exact) {
@@ -5257,18 +5333,63 @@ async function handleDeclarationCallback(env, query) {
   if (query.data === 'declaration:result:new') return sendDeclarationStart(env, message.chat.id, userId, { pilot: Boolean(state?.declarationPilotResult) });
   if (state?.declarationPilotResult && state.declarationResultId !== message.message_id &&
       state.stage === 'result' && query.data !== 'declaration:result:year:back') return;
+  if (query.data === 'declaration:result:duty') {
+    if (state?.mode !== 'declaration' || state.stage !== 'result' || state.declarationResultId !== message.message_id) return;
+    return promptDeclarationAdjustment(env, message.chat.id, userId, state);
+  }
+  if (['declaration:adjust:cancel', 'declaration:adjust:vat'].includes(query.data)) {
+    if (state?.mode !== 'declaration' || state.stage !== 'declaration-duty') return;
+    if (state.declarationAdjustmentPromptId !== message.message_id) return;
+    if (query.data.endsWith(':cancel') && state.declarationResultId) {
+      const next = { ...state, stage: 'result', declarationAdjustmentPromptId: null };
+      if (next.adjustmentOriginal) Object.assign(next, next.adjustmentOriginal);
+      delete next.adjustmentOriginal;
+      delete next.pendingTnVedCode;
+      await setCustomsState(env, userId, next);
+      await deleteBotMessage(env, message.chat.id, message.message_id);
+      return releaseTemporaryMessage(env, userId, message.message_id);
+    }
+    const next = { ...state, stage: 'paid-vat', declarationAdjustmentPromptId: null };
+    delete next.pendingTnVedCode;
+    await setCustomsState(env, userId, next);
+    return telegram(env, 'editMessageText', { chat_id: message.chat.id, message_id: message.message_id,
+      text: 'Укажите уплаченный НДС по коду 50-10 как указано в декларации.', reply_markup: declarationPaidKeyboard(state.country) });
+  }
+  const quickDuty = query.data.match(/^declaration:adjust:rate:(5|10)$/);
+  if (quickDuty) {
+    if (state?.mode !== 'declaration' || state.stage !== 'declaration-duty' ||
+        state.declarationAdjustmentPromptId !== message.message_id ||
+        !internationalTractorBasis(state.vehicle)) return;
+    const age = new Date().getUTCFullYear() - Number(state.vehicle.year);
+    if (!Number.isFinite(age) || age < 0 || age >= 7) return;
+    const next = { ...state, tnVedCode: null, dutyPercent: Number(quickDuty[1]), dutyAmountRub: null };
+    delete next.pendingTnVedCode;
+    return finishDeclarationPayment(env, message.chat.id, userId, next);
+  }
   if (query.data === 'declaration:result:international') {
     if (state?.mode !== 'declaration' || state.stage !== 'result' ||
         state.declarationResultId !== message.message_id || state.vehicle?.cargoType !== 'tractor') return;
-    const payment = internationalDeclarationPayment(state);
-    if (!payment) return;
+    const alternatives = internationalDeclarationAlternatives(state);
+    if (!alternatives.length) return promptDeclarationAdjustment(env, message.chat.id, userId, state);
     const vehicle = { ...state.vehicle, cargoType: 'tractor-international' };
-    await telegram(env, 'sendMessage', {
-      chat_id: message.chat.id, parse_mode: 'HTML',
-      text: '⚠️ <b>Условный расчёт по специальному коэффициенту</b>\n' +
-        'Не заменяет основной расчёт без подтверждения Минтранса.\n\n' +
-        declarationResultText({ ...state, vehicle }, payment)
-    });
+    const [first, ...other] = alternatives;
+    const text = '⚠️ <b>Условный расчёт по специальному коэффициенту</b>\n' +
+      'Не заменяет основной расчёт без подтверждения Минтранса.\n\n' +
+      (first.condition ? first.condition + '\n' : '') +
+      declarationResultText({ ...state, vehicle }, first.payment) +
+      other.map(({ payment, condition }) => [
+        '', `<b>Альтернативная пошлина ${payment.dutyRate.percent}%</b>`, condition,
+        `Таможенная пошлина: ${formatMoney(payment.duty)}`,
+        `НДС 22%: ${formatMoney(payment.vat)}`,
+        ...payment.util.flatMap(item => [
+          ageLabel(item.age),
+          `Доплата пошлины: ${formatMoney(item.dutyDifference)}`,
+          `Доплата НДС: ${formatMoney(item.vatDifference)}`,
+          `Коммерческий утильсбор (коэффициент ${item.coefficient}): ${formatMoney(item.amount)}`,
+          `<b>Итого к оплате: ${formatMoney(item.total)}</b>`
+        ])
+      ].join('\n')).join('\n');
+    await telegram(env, 'sendMessage', { chat_id: message.chat.id, parse_mode: 'HTML', text });
     return;
   }
   if (query.data === 'declaration:result:year:2027' && state?.mode === 'declaration' && state.stage === 'result') {
@@ -5295,10 +5416,8 @@ async function handleDeclarationCallback(env, query) {
       chat_id: message.chat.id,
       ...declarationResultMessage(complete, payment, declarationResultText(complete, payment))
     });
-    // Bind the new special-rate button to this result, never to an older calculation.
-    if (complete.vehicle.cargoType === 'tractor') {
-      await setCustomsState(env, userId, { ...complete, declarationResultId: sent.message_id });
-    }
+    // Bind the correction buttons to this result, never to an older calculation.
+    await setCustomsState(env, userId, { ...complete, declarationResultId: sent.message_id });
     return;
   }
   if (state?.mode !== 'declaration') return;
