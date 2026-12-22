@@ -83,12 +83,57 @@ function declarationExciseApplies(category) {
   return normalizedCategory === 'M1' || normalizedCategory === 'M1G';
 }
 
-export function calculateDeclarationPayment({ priceRub, vehicle, paidDutyRub = 0, paidVatRub = 0, calculationYear = new Date().getUTCFullYear() }) {
+// ЕТТ ЕАЭС, Решение Совета ЕЭК № 80 от 14.09.2021, группа 87,
+// редакция от 21.09.2026. Только подтверждённые адвалорные ставки.
+export function resolveDeclarationDuty({ tnVedCode, dutyPercent, dutyAmountRub } = {}) {
+  const code = String(tnVedCode || '').replace(/\s/g, '');
+  if (code && !/^\d{10}$/.test(code)) throw new Error('Код ТН ВЭД должен содержать 10 цифр');
+  if (dutyAmountRub != null) {
+    if (!Number.isFinite(dutyAmountRub) || dutyAmountRub < 0) throw new Error('Некорректная сумма пошлины');
+    return { code, percent: null, amountRub: dutyAmountRub, confirmed: true, source: 'сумма указана пользователем' };
+  }
+  if (dutyPercent != null) {
+    if (!Number.isFinite(dutyPercent) || dutyPercent < 0 || dutyPercent > 100) throw new Error('Некорректная ставка пошлины');
+    return { code, percent: dutyPercent, confirmed: true, source: 'ставка указана пользователем' };
+  }
+  if (!code) return { code, percent: 15, confirmed: false, source: 'предварительная ставка, требуется сверка ТН ВЭД' };
+  let percent;
+  if (/^87012[1239]1011$/.test(code)) percent = 5;
+  else if (/^87012[1239]1019$/.test(code) || /^8701241010$/.test(code) || /^87012[12349]901[29]$/.test(code)) percent = 10;
+  else if (/^87012[12349](1090|9090)$/.test(code)) percent = 13;
+  if (percent == null) throw new Error('Для этого кода ставка не определена автоматически. Укажите проверенную процентную ставку или сумму пошлины в рублях.');
+  return { code, percent, confirmed: true, source: 'ЕТТ ЕАЭС, решение № 80, группа 87' };
+}
+
+export function parseDeclarationDutyInput(value) {
+  const input = String(value ?? '').trim();
+  const code = input.replace(/\s/g, '');
+  if (/^\d{10}$/.test(code)) return { tnVedCode: code };
+  const amount = input.match(/^сумма\s+([\d\s]+(?:[.,]\d{1,2})?)\s*(?:₽|руб\.?)?$/i);
+  if (amount) {
+    const rub = Number(amount[1].replace(/\s/g,'').replace(',','.'));
+    return Number.isFinite(rub) && rub >= 0 ? { dutyAmountRub: rub } : null;
+  }
+  if (!/^\d{1,3}(?:[.,]\d{1,4})?\s*%?$/.test(input)) return null;
+  const rate = Number(input.replace(/%/g, '').replace(',', '.').trim());
+  return rate <= 100 ? { dutyPercent: rate } : null;
+}
+
+export function declarationPriceRow(name, price) {
+  const matches = [];
+  DECLARATION_PRICE_LIST.forEach((row, index) => {
+    if (row.name === name && row.price === price) matches.push(index + 1);
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export function calculateDeclarationPayment({ priceRub, priceName, vehicle, paidDutyRub = 0, paidVatRub = 0, tnVedCode, dutyPercent, dutyAmountRub, calculationYear = new Date().getUTCFullYear() }) {
   const price = Number(priceRub);
   const powerKw = Number(vehicle?.totalKw);
   if (!Number.isFinite(price) || price <= 0) throw new Error('Не указана стоимость автомобиля');
   if (!Number.isFinite(powerKw) || powerKw <= 0) throw new Error('Не указана мощность автомобиля');
-  const duty = Math.round(price * 0.15);
+  const dutyRate = resolveDeclarationDuty({ tnVedCode, dutyPercent, dutyAmountRub });
+  const duty = Math.round(dutyRate.amountRub ?? price * dutyRate.percent / 100);
   const hp = powerKw / 0.75;
   const excise = declarationExciseApplies(vehicle?.category)
     ? Math.round(hp * electricExciseRate(powerKw))
@@ -103,7 +148,7 @@ export function calculateDeclarationPayment({ priceRub, vehicle, paidDutyRub = 0
     vatDifference: Math.round(vatDifference),
     total: Math.round(dutyDifference + vatDifference + excise + item.amount)
   }));
-  return { price, duty, excise, vat, util, calculationYear };
+  return { price, priceRow: declarationPriceRow(priceName, price), duty, dutyRate, excise, vat, util, calculationYear };
 }
 
 // PP RF 1291, section II, points 12 and 17(1), note 9; as amended by 1065/1713.
