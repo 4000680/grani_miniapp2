@@ -162,6 +162,25 @@ export function internationalTractorBasis(vehicle) {
 }
 
 export function internationalDeclarationPayment(state) {
-  if (!internationalTractorBasis(state?.vehicle)) return null;
+  if (!internationalTractorBasis(state?.vehicle) || !resolveDeclarationDuty(state).confirmed) return null;
   return calculateDeclarationPayment({ ...state, vehicle: { ...state.vehicle, cargoType: 'tractor-international' } });
+}
+
+// The special recycling coefficient and the customs tariff have independent
+// eligibility conditions. For older results without a verified tariff, show
+// hypothetical 5% / 10% variants, never the generic 15% as a confirmed rate.
+export function internationalDeclarationAlternatives(state) {
+  if (!internationalTractorBasis(state?.vehicle)) return [];
+  const verified = internationalDeclarationPayment(state);
+  if (verified) return [{ payment: verified, condition: null }];
+  const age = Number(state.calculationYear ?? new Date().getUTCFullYear()) - Number(state.vehicle.year);
+  if (!Number.isFinite(age) || age < 0 || age >= 7) return [];
+  return [
+    { percent: 5, condition: 'Новый тягач Евро-4 и выше; код 8701211011 для дизельного тягача' },
+    { percent: 10, condition: 'Прочий новый тягач или бывший в эксплуатации до 7 лет (проверьте код ТН ВЭД)' }
+  ].map(({ percent, condition }) => {
+    const payment = internationalDeclarationPayment({ ...state, dutyPercent: percent });
+    payment.dutyRate = { ...payment.dutyRate, confirmed: false, source: 'условный вариант ЕТТ ЕАЭС, решение № 80, группа 87' };
+    return { payment, condition };
+  });
 }

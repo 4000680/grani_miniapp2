@@ -36,8 +36,6 @@ test('price register returns the actual source row for both names',()=>{
 
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
-import { parseFlexibleDate } from '../src/document-processing.js';
-import { convertCurrencyToRub } from '../src/customs-calculation.js';
 const source = readFileSync(new URL('../src/index.js',import.meta.url),'utf8');
 
 test('declaration correction accepts a code and recalculates without a new document', async()=>{
@@ -69,20 +67,10 @@ test('declaration correction accepts a code and recalculates without a new docum
   assert.equal(result.dutyRate.code,'8704999999');
 });
 
-test('changing the rate date recalculates both previously entered foreign payments',async()=>{
-  const state={mode:'declaration',stage:'declaration-date',vehicle,priceRub:10340794.83,paidDuty:3300372.55,paidVat:8318267.95,country:'KZ',tnVedCode:'8701211011',calculationYear:2026};
-  let complete;
-  const context=vm.createContext({
-    getCustomsState:async()=>state,
-    parseFlexibleDate,formatDate:d=>d.toLocaleDateString('ru-RU',{timeZone:'UTC'}),
-    DECLARATION_COUNTRIES:{KZ:{currency:'KZT'}},
-    cbrCurrencyRate:async(code,date)=>{assert.equal(code,'KZT');assert.equal(date,'21.12.2026');return {unitRate:0.179778};},
-    convertCurrencyToRub,finishDeclarationPayment:async(_e,_c,_u,x)=>{complete=x;},
-  });
-  const start=source.indexOf('async function handleDeclarationReply(');
-  vm.runInContext(source.slice(start,source.indexOf('async function handleDeclarationCallback(',start)),context);
-  await context.handleDeclarationReply({}, {chat:{id:7},from:{id:7},text:'21.12.2026'});
-  assert.equal(complete.paidDutyRub,593334);
-  assert.equal(complete.paidVatRub,1495442);
-  assert.equal(calculateDeclarationPayment(complete).util[0].total,1743782);
+test('declaration keeps the automatic currency rate and omits the date adjustment',()=>{
+  const start=source.indexOf('async function cbrCurrencyRate(');
+  const fn=source.slice(start,source.indexOf('\n}',start)+2);
+  assert.match(fn,/fetch\('https:\/\/www.cbr.ru\/scripts\/XML_daily.asp'\)/);
+  assert.doesNotMatch(fn,/date_req|requestedDate/);
+  assert.doesNotMatch(source,/declaration:result:date|declaration-date|Дата курса/);
 });
